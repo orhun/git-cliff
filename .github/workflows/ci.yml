@@ -84,6 +84,58 @@ jobs:
           verbose: true
           token: ${{ secrets.CODECOV_TOKEN }}
 
+  benchmarks:
+    name: Benchmarks (informational)
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    steps:
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@4305c38b25d97ef35a8ad1f985ccf2d2242004f2 # stable
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+      - name: Check whether the base branch has the benchmark targets
+        id: benchmark-baseline
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch origin "${{ github.base_ref }}" --depth=1
+          if git cat-file -e FETCH_HEAD:git-cliff/benches/changelog.rs && \
+             git cat-file -e FETCH_HEAD:git-cliff-core/benches/changelog.rs; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Compare end-to-end benchmarks with the base branch
+        if: github.event_name == 'pull_request' && steps.benchmark-baseline.outputs.available == 'true'
+        uses: wcampbell0x2a/rust-bench-compare-action@5ed4ab69c252f00848a0c9235b087ed4309d0372 # v1.2.0
+        with:
+          package: git-cliff
+          benchName: changelog
+          branchName: ${{ github.base_ref }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compare core benchmarks with the base branch
+        if: github.event_name == 'pull_request' && steps.benchmark-baseline.outputs.available == 'true'
+        uses: wcampbell0x2a/rust-bench-compare-action@5ed4ab69c252f00848a0c9235b087ed4309d0372 # v1.2.0
+        with:
+          package: git-cliff-core
+          benchName: changelog
+          branchName: ${{ github.base_ref }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run end-to-end benchmarks
+        if: github.event_name != 'pull_request' || steps.benchmark-baseline.outputs.available != 'true'
+        run: >-
+          cargo bench --locked -p git-cliff --bench changelog --
+          --warm-up-time 1 --measurement-time 2 --sample-size 10
+      - name: Run core benchmarks
+        if: github.event_name != 'pull_request' || steps.benchmark-baseline.outputs.available != 'true'
+        run: >-
+          cargo bench --locked -p git-cliff-core --bench changelog --
+          --warm-up-time 1 --measurement-time 2 --sample-size 10
+
   clippy:
     name: Lints
     runs-on: ubuntu-22.04
