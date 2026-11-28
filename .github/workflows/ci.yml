@@ -85,7 +85,7 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
 
   benchmarks:
-    name: Benchmarks (informational)
+    name: Benchmarks
     runs-on: ubuntu-22.04
     continue-on-error: true
     steps:
