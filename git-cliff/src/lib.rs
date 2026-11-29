@@ -27,7 +27,7 @@ use git_cliff_core::config::{CommitParser, Config};
 use git_cliff_core::embed::{BuiltinConfig, EmbeddedConfig};
 use git_cliff_core::error::{Error, Result};
 use git_cliff_core::release::Release;
-use git_cliff_core::repo::{Repository, SubmoduleRange};
+use git_cliff_core::repo::{CommitTags, Repository, SubmoduleRange};
 use git_cliff_core::{DEFAULT_CONFIG, IGNORE_FILE};
 use glob::Pattern;
 
@@ -45,6 +45,50 @@ pub fn check_new_version() {
     }
 }
 
+/// Filters tags according to `skip_tags`, `count_tags`, and `ignore_tags`.
+///
+/// Tags on the same commit are filtered individually so ignoring or excluding
+/// one tag does not drop other tags pointing at that commit.
+fn filter_tags(tags: &mut CommitTags, config: &Config) {
+    let skip_regex = config.git.skip_tags.as_ref();
+    let ignore_regex = config.git.ignore_tags.as_ref();
+    let count_tags = config.git.count_tags.as_ref();
+    tags.retain(|_, commit_tags| {
+        commit_tags.retain(|tag| {
+            let name = &tag.name;
+
+            // Keep skip tags to drop commits in the later stage.
+            let skip = skip_regex.is_some_and(|r| r.is_match(name));
+            if skip {
+                return true;
+            }
+
+            let count = count_tags.is_none_or(|r| {
+                let count_tag = r.is_match(name);
+                if count_tag {
+                    tracing::debug!("Counting release: {name}");
+                }
+                count_tag
+            });
+
+            let ignore = ignore_regex.is_some_and(|r| {
+                if r.as_str().trim().is_empty() {
+                    return false;
+                }
+
+                let ignore_tag = r.is_match(name);
+                if ignore_tag {
+                    tracing::debug!("Ignoring release: {name}");
+                }
+                ignore_tag
+            });
+
+            count && !ignore
+        });
+        !commit_tags.is_empty()
+    });
+}
+
 /// Produces a commit range on the format `BASE..HEAD`, derived from the
 /// command line arguments and repository tags.
 ///
@@ -54,12 +98,22 @@ fn determine_commit_range(
     config: &Config,
     repository: &Repository,
 ) -> Result<Option<String>> {
-    let tags = repository.tags(
+    let mut tags = repository.tags_by_commit(
         &config.git.tag_pattern,
         args.topo_order,
         args.use_branch_tags,
     )?;
+    filter_tags(&mut tags, config);
+    determine_commit_range_from_tags(args, config, repository, &tags)
+}
 
+/// Produces a commit range from already-fetched and filtered repository tags.
+fn determine_commit_range_from_tags(
+    args: &Opt,
+    config: &Config,
+    repository: &Repository,
+    tags: &CommitTags,
+) -> Result<Option<String>> {
     let mut commit_range = args.range.clone();
     if args.unreleased {
         if let Some(last_tag) = tags.last().map(|(k, _)| k) {
@@ -81,12 +135,21 @@ fn determine_commit_range(
         } else {
             let mut tag_index = tags.len() - 2;
             if args.current {
-                if let Some(current_tag_index) = repository.current_tag().as_ref().and_then(|tag| {
-                    tags.iter()
-                        .enumerate()
-                        .find(|(_, (_, v))| v.name == tag.name)
-                        .map(|(i, _)| i)
-                }) {
+                let current_tag_index = repository
+                    .current_tag()
+                    .as_ref()
+                    .and_then(|tag| {
+                        tags.iter().position(|(_, commit_tags)| {
+                            commit_tags.iter().any(|t| t.name == tag.name)
+                        })
+                    })
+                    .or_else(|| {
+                        repository
+                            .head_commit_id()
+                            .ok()
+                            .and_then(|head_id| tags.get_index_of(&head_id))
+                    });
+                if let Some(current_tag_index) = current_tag_index {
                     match current_tag_index.checked_sub(1) {
                         Some(i) => tag_index = i,
                         None => {
@@ -239,47 +302,14 @@ fn process_repository<'a>(
     config: &mut Config,
     args: &Opt,
 ) -> Result<Vec<Release<'a>>> {
-    let mut tags = repository.tags(
+    let mut tags = repository.tags_by_commit(
         &config.git.tag_pattern,
         args.topo_order,
         args.use_branch_tags,
     )?;
-    let skip_regex = config.git.skip_tags.as_ref();
-    let ignore_regex = config.git.ignore_tags.as_ref();
-    let count_tags = config.git.count_tags.as_ref();
     let recurse_submodules = config.git.recurse_submodules.unwrap_or(false);
     let compute_commit_statistics = args.context || config.uses_commit_statistics()?;
-    tags.retain(|_, tag| {
-        let name = &tag.name;
-
-        // Keep skip tags to drop commits in the later stage.
-        let skip = skip_regex.is_some_and(|r| r.is_match(name));
-        if skip {
-            return true;
-        }
-
-        let count = count_tags.is_none_or(|r| {
-            let count_tag = r.is_match(name);
-            if count_tag {
-                tracing::debug!("Counting release: {name}");
-            }
-            count_tag
-        });
-
-        let ignore = ignore_regex.is_some_and(|r| {
-            if r.as_str().trim().is_empty() {
-                return false;
-            }
-
-            let ignore_tag = r.is_match(name);
-            if ignore_tag {
-                tracing::debug!("Ignoring release: {name}");
-            }
-            ignore_tag
-        });
-
-        count && !ignore
-    });
+    filter_tags(&mut tags, config);
 
     if !config.remote.is_any_set() {
         match repository.upstream_remote() {
@@ -320,7 +350,7 @@ fn process_repository<'a>(
     tracing::trace!("Config: {config:#?}");
 
     // Parse commits.
-    let commit_range = determine_commit_range(args, config, repository)?;
+    let commit_range = determine_commit_range_from_tags(args, config, repository, &tags)?;
 
     // Include only the current directory if not running from the root repository.
     //
@@ -385,14 +415,16 @@ fn process_repository<'a>(
     let mut tag_timestamp = None;
     if let Some(ref tag) = args.tag {
         if let Some(commit_id) = commits.first().map(|c| c.id().to_string()) {
-            match tags.get(&commit_id) {
-                Some(tag) => {
-                    tracing::warn!("There is already a tag ({}) for {}", tag.name, commit_id);
-                    tag_timestamp = Some(commits[0].time().seconds());
-                }
-                None => {
-                    tags.insert(commit_id, repository.resolve_tag(tag));
-                }
+            let entry = tags.entry(commit_id.clone()).or_default();
+            if let Some(existing_tag) = entry.iter().find(|t| t.name == *tag) {
+                tracing::warn!(
+                    "There is already a tag ({}) for {}",
+                    existing_tag.name,
+                    commit_id
+                );
+                tag_timestamp = Some(commits[0].time().seconds());
+            } else {
+                entry.push(repository.resolve_tag(tag));
             }
         } else {
             releases[0].version = Some(tag.clone());
@@ -409,7 +441,8 @@ fn process_repository<'a>(
     // position in the linearized log.
     // Only tags present in the walk can be release boundaries.
     let commit_ids: HashSet<_> = commits.iter().map(|commit| commit.id()).collect();
-    let ownership = repository.commit_tag_ownership(&tags, &commit_ids)?;
+    let ownership = repository
+        .commit_tag_ownership_for_commits(tags.keys().map(String::as_str), &commit_ids)?;
 
     // Group commits by owning tag in a single pass, keeping each group
     // oldest-first. Unowned commits remain unreleased.
@@ -470,29 +503,43 @@ fn process_repository<'a>(
         let commit_id = commit.id.clone();
         release.commits.push(commit);
         release.repository = Some(repository_path.clone());
-        release.commit_id = Some(commit_id);
-        if let Some(tag) = tags.get(release.commit_id.as_ref().unwrap()) {
-            release.version = Some(tag.name.clone());
-            release.message.clone_from(&tag.message);
-            release.timestamp = if args.tag.as_deref() == Some(tag.name.as_str()) {
-                match tag_timestamp {
-                    Some(timestamp) => Some(timestamp),
-                    None => Some(
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)?
-                            .as_secs()
-                            .try_into()?,
-                    ),
+        release.commit_id = Some(commit_id.clone());
+        if let Some(commit_tags) = tags.get(&commit_id) {
+            let base_commits = (commit_tags.len() > 1).then(|| release.commits.clone());
+            for (idx, tag) in commit_tags.iter().enumerate() {
+                let current_release = if idx == 0 {
+                    releases.last_mut().unwrap()
+                } else {
+                    releases.push(Release {
+                        commits: base_commits.clone().unwrap_or_default(),
+                        repository: Some(repository_path.clone()),
+                        commit_id: Some(commit_id.clone()),
+                        ..Default::default()
+                    });
+                    releases.last_mut().unwrap()
+                };
+                current_release.version = Some(tag.name.clone());
+                current_release.message.clone_from(&tag.message);
+                current_release.timestamp = if args.tag.as_deref() == Some(tag.name.as_str()) {
+                    match tag_timestamp {
+                        Some(timestamp) => Some(timestamp),
+                        None => Some(
+                            SystemTime::now()
+                                .duration_since(UNIX_EPOCH)?
+                                .as_secs()
+                                .try_into()?,
+                        ),
+                    }
+                } else {
+                    Some(git_commit.time().seconds())
+                };
+                if first_processed_tag.is_none() {
+                    first_processed_tag = Some(tag);
                 }
-            } else {
-                Some(git_commit.time().seconds())
-            };
-            if first_processed_tag.is_none() {
-                first_processed_tag = Some(tag);
+                previous_release.previous = None;
+                current_release.previous = Some(Box::new(previous_release));
+                previous_release = current_release.clone();
             }
-            previous_release.previous = None;
-            release.previous = Some(Box::new(previous_release));
-            previous_release = release.clone();
             releases.push(Release::default());
         }
     }
@@ -530,13 +577,13 @@ fn process_repository<'a>(
         let first_tag = first_processed_tag
             .map(|tag| {
                 tags.iter()
-                    .enumerate()
-                    .find(|(_, (_, v))| v.name == tag.name)
-                    .and_then(|(i, _)| i.checked_sub(1))
+                    .position(|(_, commit_tags)| commit_tags.iter().any(|t| t.name == tag.name))
+                    .and_then(|i| i.checked_sub(1))
                     .and_then(|i| tags.get_index(i))
             })
             .or_else(|| Some(tags.last()))
-            .flatten();
+            .flatten()
+            .and_then(|(commit_id, commit_tags)| commit_tags.last().map(|tag| (commit_id, tag)));
 
         // Set the previous release if the first tag is found.
         if let Some((commit_id, tag)) = first_tag {
@@ -1038,6 +1085,349 @@ mod tests {
     fn workdir_include_pattern_is_none_for_repo_root() -> Result<()> {
         let root = TempDir::with_prefix("git-cliff-")?;
         assert_eq!(None, workdir_include_pattern(root.path(), root.path())?);
+        Ok(())
+    }
+
+    const DAY_1: i64 = 1_704_067_200; // 2024-01-01T00:00:00Z
+    const DAY_2: i64 = 1_704_153_600; // 2024-01-02T00:00:00Z
+    const DAY_2_PLUS_1H: i64 = 1_704_157_200; // 2024-01-02T01:00:00Z
+    const DAY_3: i64 = 1_704_240_000; // 2024-01-03T00:00:00Z
+    const DAY_4: i64 = 1_704_326_400; // 2024-01-04T00:00:00Z
+
+    struct TestRepo {
+        dir: TempDir,
+        repo: git2::Repository,
+        head: Option<git2::Oid>,
+    }
+
+    impl TestRepo {
+        fn new() -> Self {
+            let dir =
+                TempDir::with_prefix("git-cliff-multi-tag-").expect("failed to create temp dir");
+            let repo = git2::Repository::init(dir.path()).expect("failed to init git repo");
+            fs::write(
+                dir.path().join("cliff.toml"),
+                r#"
+[changelog]
+body = """
+{% if version %}## {{ version }}{% else %}## unreleased{% endif %}
+{% for commit in commits %}- {{ commit.message }}
+{% endfor %}
+"""
+
+[git]
+conventional_commits = true
+filter_unconventional = false
+commit_parsers = [
+    { message = "^feat", group = "Features" },
+    { message = "^fix", group = "Bug Fixes" },
+    { message = ".*", group = "Other" },
+]
+"#,
+            )
+            .expect("failed to write cliff.toml");
+            Self {
+                dir,
+                repo,
+                head: None,
+            }
+        }
+
+        fn path(&self) -> &Path {
+            self.dir.path()
+        }
+
+        fn commit(&mut self, message: &str, timestamp: i64) -> git2::Oid {
+            let tree_id = self
+                .repo
+                .index()
+                .expect("failed to open index")
+                .write_tree()
+                .expect("failed to write tree");
+            let tree = self.repo.find_tree(tree_id).expect("failed to find tree");
+            let time = git2::Time::new(timestamp, 0);
+            let signature = git2::Signature::new("test", "test@example.com", &time)
+                .expect("failed to build signature");
+            let parents: Vec<_> = self
+                .head
+                .map(|id| self.repo.find_commit(id).expect("failed to find parent"))
+                .into_iter()
+                .collect();
+            let parent_refs: Vec<_> = parents.iter().collect();
+            let oid = self
+                .repo
+                .commit(
+                    Some("HEAD"),
+                    &signature,
+                    &signature,
+                    message,
+                    &tree,
+                    &parent_refs,
+                )
+                .expect("failed to create commit");
+            self.head = Some(oid);
+            oid
+        }
+
+        fn tag_lightweight(&self, name: &str) {
+            let oid = self.head.expect("cannot tag before creating a commit");
+            let target = self
+                .repo
+                .find_object(oid, None)
+                .expect("failed to find commit object");
+            self.repo
+                .tag_lightweight(name, &target, false)
+                .expect("failed to create lightweight tag");
+        }
+
+        fn tag_annotated(&self, name: &str, message: &str, timestamp: i64) {
+            let oid = self.head.expect("cannot tag before creating a commit");
+            let target = self
+                .repo
+                .find_object(oid, None)
+                .expect("failed to find commit object");
+            let time = git2::Time::new(timestamp, 0);
+            let tagger = git2::Signature::new("test", "test@example.com", &time)
+                .expect("failed to build tagger signature");
+            self.repo
+                .tag(name, &target, &tagger, message, false)
+                .expect("failed to create annotated tag");
+        }
+    }
+
+    fn run_cliff_in_repo(dir: &Path, extra_args: &[&str]) -> Result<Changelog<'static>> {
+        use clap::Parser;
+        let repo_str = dir.to_string_lossy().into_owned();
+        let config_str = dir.join("cliff.toml").to_string_lossy().into_owned();
+        let mut argv = vec![
+            "git-cliff".to_string(),
+            "--repository".to_string(),
+            repo_str,
+            "--config".to_string(),
+            config_str,
+            "--offline".to_string(),
+        ];
+        argv.extend(extra_args.iter().map(|s| (*s).to_string()));
+        let args = Opt::try_parse_from(argv).expect("failed to parse test args");
+        run(args)
+    }
+
+    #[test]
+    fn multiple_tags_on_single_commit_generate_separate_releases() -> Result<()> {
+        let mut repo = TestRepo::new();
+
+        repo.commit("feat: dual release", DAY_1);
+        repo.tag_lightweight("pkg-a/v1.0.0");
+        repo.tag_lightweight("pkg-b/v1.0.0");
+
+        let changelog = run_cliff_in_repo(repo.path(), &[])?;
+        let versions: Vec<_> = changelog
+            .releases
+            .iter()
+            .map(|r| r.version.as_deref())
+            .collect();
+        assert_eq!(versions, vec![Some("pkg-b/v1.0.0"), Some("pkg-a/v1.0.0")]);
+        assert_eq!(changelog.releases[0].commits.len(), 1);
+        assert_eq!(changelog.releases[1].commits.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_tags_on_single_commit_with_ignore_tags() -> Result<()> {
+        let mut repo = TestRepo::new();
+
+        repo.commit("feat: beta 1", DAY_1);
+        repo.tag_lightweight("v1.0.0-rc.1");
+
+        repo.commit("feat: final", DAY_2);
+        repo.tag_lightweight("v1.0.0-rc.2");
+        repo.tag_lightweight("v1.0.0");
+
+        let changelog = run_cliff_in_repo(repo.path(), &["--ignore-tags", ".*-rc.*"])?;
+        let versions: Vec<_> = changelog
+            .releases
+            .iter()
+            .map(|r| r.version.as_deref())
+            .collect();
+        assert_eq!(versions, vec![Some("v1.0.0")]);
+        assert_eq!(changelog.releases[0].commits.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn tag_flag_on_commit_that_already_has_different_tag() -> Result<()> {
+        let mut repo = TestRepo::new();
+
+        repo.commit("feat: shared change", DAY_1);
+        repo.tag_lightweight("math/v1.0.0-rc.0");
+
+        let changelog = run_cliff_in_repo(repo.path(), &["--tag", "log/v0.1.0"])?;
+        let versions: Vec<_> = changelog
+            .releases
+            .iter()
+            .map(|r| r.version.as_deref())
+            .collect();
+        assert_eq!(versions, vec![Some("log/v0.1.0"), Some("math/v1.0.0-rc.0")]);
+        Ok(())
+    }
+
+    #[test]
+    fn current_flag_with_multiple_tags_and_tag_pattern() -> Result<()> {
+        let mut repo = TestRepo::new();
+
+        repo.commit("feat: baseline", DAY_1);
+        repo.tag_lightweight("Proj1-1.0.0");
+        repo.tag_lightweight("Proj2-1.0.0");
+
+        repo.commit("fix: second", DAY_2);
+        repo.tag_lightweight("Proj1-2.0.0");
+        repo.tag_lightweight("Proj2-2.0.0");
+
+        let changelog = run_cliff_in_repo(repo.path(), &["--current", "--tag-pattern", "^Proj2-"])?;
+        let versions: Vec<_> = changelog
+            .releases
+            .iter()
+            .map(|r| r.version.as_deref())
+            .collect();
+        assert_eq!(versions, vec![Some("Proj2-2.0.0")]);
+        assert_eq!(
+            changelog.releases[0]
+                .previous
+                .as_ref()
+                .and_then(|p| p.version.as_deref()),
+            Some("Proj2-1.0.0")
+        );
+
+        // An untagged commit on top of tagged commits still fails `--current`.
+        repo.commit("feat: untagged", DAY_3);
+        let err = run_cliff_in_repo(repo.path(), &["--current", "--tag-pattern", "^Proj2-"]);
+        assert!(err.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_tags_on_single_commit_with_skip_and_count_tags() -> Result<()> {
+        let mut repo = TestRepo::new();
+
+        repo.commit("feat: initial", DAY_1);
+        repo.tag_lightweight("v0.1.0");
+
+        repo.commit("feat: release", DAY_2);
+        repo.tag_lightweight("v1.0.0-beta.1");
+        repo.tag_lightweight("v1.0.0");
+
+        // Skipping beta tag keeps the co-located stable release and re-links its previous.
+        let skipped = run_cliff_in_repo(repo.path(), &["--skip-tags", ".*-beta.*"])?;
+        let versions: Vec<_> = skipped
+            .releases
+            .iter()
+            .map(|r| r.version.as_deref())
+            .collect();
+        assert_eq!(versions, vec![Some("v1.0.0"), Some("v0.1.0")]);
+        assert_eq!(
+            skipped.releases[0]
+                .previous
+                .as_ref()
+                .and_then(|p| p.version.as_deref()),
+            Some("v0.1.0")
+        );
+
+        // Counting only stable tags drops the co-located beta tag without dropping v1.0.0.
+        let counted = run_cliff_in_repo(repo.path(), &["--count-tags", r"^v\d+\.\d+\.\d+$"])?;
+        let counted_versions: Vec<_> = counted
+            .releases
+            .iter()
+            .map(|r| r.version.as_deref())
+            .collect();
+        assert_eq!(counted_versions, vec![Some("v1.0.0"), Some("v0.1.0")]);
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_tags_mixed_annotated_lightweight_across_commits() -> Result<()> {
+        let mut repo = TestRepo::new();
+
+        repo.commit("feat: first", DAY_1);
+        repo.tag_lightweight("v0.1.0");
+
+        repo.commit("feat: shared", DAY_2);
+        repo.tag_lightweight("pkg-a/v1.0.0");
+        repo.tag_annotated("pkg-b/v1.0.0", "pkg-b notes", DAY_2_PLUS_1H);
+
+        repo.commit("fix: followup", DAY_3);
+        repo.tag_lightweight("v0.2.0");
+
+        repo.commit("feat: wip", DAY_4);
+
+        let changelog = run_cliff_in_repo(repo.path(), &[])?;
+        let versions: Vec<_> = changelog
+            .releases
+            .iter()
+            .map(|r| r.version.as_deref())
+            .collect();
+        assert_eq!(versions, vec![
+            None,
+            Some("v0.2.0"),
+            Some("pkg-b/v1.0.0"),
+            Some("pkg-a/v1.0.0"),
+            Some("v0.1.0"),
+        ]);
+        // Annotated and lightweight tag messages remain distinct.
+        assert_eq!(
+            changelog.releases[2].message.as_deref(),
+            Some("pkg-b notes")
+        );
+        assert_eq!(changelog.releases[3].message.as_deref(), None);
+        // Each release has its expected previous version.
+        assert_eq!(
+            changelog.releases[1]
+                .previous
+                .as_ref()
+                .and_then(|p| p.version.as_deref()),
+            Some("pkg-b/v1.0.0")
+        );
+        assert_eq!(
+            changelog.releases[2]
+                .previous
+                .as_ref()
+                .and_then(|p| p.version.as_deref()),
+            Some("pkg-a/v1.0.0")
+        );
+        assert_eq!(
+            changelog.releases[3]
+                .previous
+                .as_ref()
+                .and_then(|p| p.version.as_deref()),
+            Some("v0.1.0")
+        );
+
+        // Passing `--tag` with an already-existing tag name on HEAD does not duplicate it.
+        repo.tag_lightweight("v0.3.0");
+        let same_tag = run_cliff_in_repo(repo.path(), &["--tag", "v0.3.0"])?;
+        let count_v030 = same_tag
+            .releases
+            .iter()
+            .filter(|r| r.version.as_deref() == Some("v0.3.0"))
+            .count();
+        assert_eq!(count_v030, 1);
+
+        // `--latest` when the latest commit has multiple tags still includes that commit's
+        // releases.
+        repo.tag_lightweight("pkg-a/v1.1.0");
+        let latest = run_cliff_in_repo(repo.path(), &["--latest"])?;
+        let latest_versions: Vec<_> = latest
+            .releases
+            .iter()
+            .map(|r| r.version.as_deref())
+            .collect();
+        assert_eq!(latest_versions, vec![Some("v0.3.0"), Some("pkg-a/v1.1.0")]);
+        assert_eq!(
+            latest.releases[1]
+                .previous
+                .as_ref()
+                .and_then(|p| p.version.as_deref()),
+            Some("v0.2.0")
+        );
         Ok(())
     }
 }

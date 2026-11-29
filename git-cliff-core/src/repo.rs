@@ -55,6 +55,9 @@ pub struct SubmoduleRange {
     pub range: String,
 }
 
+/// Ordered map from commit ID to all matching tags pointing at that commit.
+pub type CommitTags = IndexMap<String, Vec<Tag>>;
+
 impl Repository {
     /// Opens a repository from the given path.
     ///
@@ -488,6 +491,15 @@ impl Repository {
         changed_files
     }
 
+    /// Returns the commit ID of `HEAD`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `HEAD` cannot be resolved to a commit.
+    pub fn head_commit_id(&self) -> Result<String> {
+        Ok(self.inner.head()?.peel_to_commit()?.id().to_string())
+    }
+
     /// Returns the current tag.
     ///
     /// It is the same as running `git describe --tags`
@@ -554,14 +566,42 @@ impl Repository {
 
     /// Parses and returns a commit-tag map.
     ///
-    /// It collects lightweight and annotated tags.
+    /// It collects lightweight and annotated tags. When multiple tags point to
+    /// the same commit, only the last tag for that commit is kept; use
+    /// [`Self::tags_by_commit`] to preserve all tags on a commit.
     pub fn tags(
         &self,
         pattern: &Option<Regex>,
         topo_order: bool,
         use_branch_tags: bool,
     ) -> Result<IndexMap<String, Tag>> {
-        let mut tags: Vec<(Commit, Tag)> = Vec::new();
+        Ok(self
+            .tags_by_commit(pattern, topo_order, use_branch_tags)?
+            .into_iter()
+            .filter_map(|(commit_id, mut commit_tags)| {
+                commit_tags.pop().map(|tag| (commit_id, tag))
+            })
+            .collect())
+    }
+
+    /// Parses and returns a map from commit ID to all matching tags on that
+    /// commit.
+    ///
+    /// It collects lightweight and annotated tags. When `topo_order` is
+    /// `false`, commits are ordered by commit timestamp and multiple tags on
+    /// the same commit are ordered by tagger timestamp (falling back to the
+    /// commit timestamp for lightweight tags).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Git tags or `HEAD` cannot be read.
+    pub fn tags_by_commit(
+        &self,
+        pattern: &Option<Regex>,
+        topo_order: bool,
+        use_branch_tags: bool,
+    ) -> Result<CommitTags> {
+        let mut tags: Vec<(Commit, Option<i64>, Tag)> = Vec::new();
         let tag_names = self.inner.tag_names(None)?;
         let head_commit = self.inner.head()?.peel_to_commit()?;
         for name in tag_names
@@ -577,7 +617,7 @@ impl Repository {
                     continue;
                 }
 
-                tags.push((commit, Tag {
+                tags.push((commit, None, Tag {
                     name,
                     message: None,
                 }));
@@ -591,7 +631,8 @@ impl Repository {
                     if use_branch_tags && !self.should_include_tag(&head_commit, &commit)? {
                         continue;
                     }
-                    tags.push((commit, Tag {
+                    let tagger_time = tag.tagger().map(|sig| sig.when().seconds());
+                    tags.push((commit, tagger_time, Tag {
                         name: tag.name().map(String::from).unwrap_or(name),
                         message: tag
                             .message()
@@ -603,11 +644,31 @@ impl Repository {
             }
         }
         if !topo_order {
-            tags.sort_by_key(|a| a.0.time().seconds());
+            tags.sort_by_key(|(commit, _, _)| commit.time().seconds());
         }
-        Ok(tags
+        let mut grouped: IndexMap<String, Vec<(i64, Tag)>> = IndexMap::new();
+        for (commit, tagger_time, tag) in tags {
+            let sort_time = tagger_time.unwrap_or_else(|| commit.time().seconds());
+            grouped
+                .entry(commit.id().to_string())
+                .or_default()
+                .push((sort_time, tag));
+        }
+        if !topo_order {
+            for commit_tags in grouped.values_mut() {
+                if commit_tags.len() > 1 {
+                    commit_tags.sort_by_key(|(tag_time, _)| *tag_time);
+                }
+            }
+        }
+        Ok(grouped
             .into_iter()
-            .map(|(a, b)| (a.id().to_string(), b))
+            .map(|(commit_id, commit_tags)| {
+                (
+                    commit_id,
+                    commit_tags.into_iter().map(|(_, tag)| tag).collect(),
+                )
+            })
             .collect())
     }
 
@@ -632,10 +693,26 @@ impl Repository {
         tags: &IndexMap<String, Tag>,
         boundary_ids: &HashSet<Oid>,
     ) -> Result<HashMap<Oid, String>> {
+        self.commit_tag_ownership_for_commits(tags.keys().map(String::as_str), boundary_ids)
+    }
+
+    /// Maps each commit id to the id of the earliest tagged commit in
+    /// `tag_commit_ids` (ordered oldest to newest) that can reach it.
+    ///
+    /// See [`Self::commit_tag_ownership`] for details.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a revwalk cannot be created or initialized.
+    pub fn commit_tag_ownership_for_commits<'a>(
+        &self,
+        tag_commit_ids: impl IntoIterator<Item = &'a str>,
+        boundary_ids: &HashSet<Oid>,
+    ) -> Result<HashMap<Oid, String>> {
         let mut ownership = HashMap::new();
         // Only tags that are part of the walked history can act as boundaries.
-        let tag_ids: Vec<(Oid, &String)> = tags
-            .keys()
+        let tag_ids: Vec<(Oid, &str)> = tag_commit_ids
+            .into_iter()
             .filter_map(|id| Oid::from_str(id).ok().map(|oid| (oid, id)))
             .filter(|(oid, _)| boundary_ids.contains(oid))
             .collect();
@@ -650,7 +727,7 @@ impl Repository {
             }
             for oid in revwalk.filter_map(StdResult::ok) {
                 if boundary_ids.contains(&oid) {
-                    ownership.entry(oid).or_insert_with(|| (*tag_id).clone());
+                    ownership.entry(oid).or_insert_with(|| (*tag_id).to_owned());
                     if ownership.len() == boundary_ids.len() {
                         return Ok(ownership);
                     }
@@ -938,6 +1015,97 @@ mod test {
                 .expect("nested tag should resolve to commit")
                 .name,
             "v1.0.0-stable"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn git_multiple_tags_on_single_commit() -> Result<()> {
+        let (repo, temp_dir) = create_temp_repo();
+        let path = temp_dir.path();
+
+        let commit = create_commit_with_files(&repo, vec![("initial.txt", "initial content")]);
+        let commit_id = commit.id().to_string();
+
+        // Mix lightweight and annotated tags on the same commit, with explicit
+        // tagger timestamps where the alphabetically earlier tag is newer.
+        let status = Command::new("git")
+            .args(["tag", "pkg-a/v1.0.0"])
+            .current_dir(path)
+            .status()?;
+        assert!(status.success());
+
+        let status = Command::new("git")
+            .args([
+                "tag",
+                "-a",
+                "v1.0.0-rc.1",
+                "--no-sign",
+                "-m",
+                "release candidate",
+            ])
+            .env("GIT_COMMITTER_DATE", "2024-01-01T01:00:00Z")
+            .current_dir(path)
+            .status()?;
+        assert!(status.success());
+
+        let status = Command::new("git")
+            .args(["tag", "-a", "v1.0.0", "--no-sign", "-m", "stable release"])
+            .env("GIT_COMMITTER_DATE", "2024-01-01T02:00:00Z")
+            .current_dir(path)
+            .status()?;
+        assert!(status.success());
+
+        let grouped = repo.tags_by_commit(&None, false, false)?;
+        let commit_tags = grouped
+            .get(&commit_id)
+            .expect("commit should have multiple tags");
+        assert_eq!(commit_tags.len(), 3);
+        // Chronological order within the same commit: annotated tags ordered by
+        // tagger timestamp; lightweight tag uses commit timestamp.
+        let names: Vec<&str> = commit_tags.iter().map(|t| t.name.as_str()).collect();
+        let rc_pos = names
+            .iter()
+            .position(|&n| n == "v1.0.0-rc.1")
+            .expect("rc tag present");
+        let stable_pos = names
+            .iter()
+            .position(|&n| n == "v1.0.0")
+            .expect("stable tag present");
+        assert!(
+            rc_pos < stable_pos,
+            "older annotated tag should come before newer annotated tag: {names:?}"
+        );
+        assert_eq!(
+            commit_tags
+                .iter()
+                .find(|t| t.name == "pkg-a/v1.0.0")
+                .and_then(|t| t.message.as_deref()),
+            None
+        );
+        assert_eq!(
+            commit_tags
+                .iter()
+                .find(|t| t.name == "v1.0.0")
+                .and_then(|t| t.message.as_deref()),
+            Some("stable release")
+        );
+
+        // Filtering with tag_pattern preserves only the matching tag on the commit.
+        let filtered = repo.tags_by_commit(&Some(Regex::new("^pkg-a/")?), false, false)?;
+        let filtered_tags = filtered
+            .get(&commit_id)
+            .expect("matching tag should be retained");
+        assert_eq!(filtered_tags.len(), 1);
+        assert_eq!(filtered_tags[0].name, "pkg-a/v1.0.0");
+
+        // Topological ordering preserves all tags on the same commit as well.
+        let topo = repo.tags_by_commit(&None, true, false)?;
+        assert_eq!(
+            topo.get(&commit_id)
+                .expect("tags present in topo order")
+                .len(),
+            3
         );
         Ok(())
     }
