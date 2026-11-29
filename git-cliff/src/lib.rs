@@ -1040,4 +1040,118 @@ mod tests {
         assert_eq!(None, workdir_include_pattern(root.path(), root.path())?);
         Ok(())
     }
+
+    #[test]
+    fn topo_order_latest_and_unreleased_use_topological_tag_order() -> Result<()> {
+        use std::process::Command;
+
+        use clap::Parser;
+
+        let temp_dir = TempDir::with_prefix("git-cliff-")?;
+        let path = temp_dir.path();
+        let run_git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(path)
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+                .output()
+                .expect("failed to execute git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@example.invalid"]);
+        run_git(&["config", "user.name", "test"]);
+
+        run_git(&[
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-m",
+            "feat: new",
+        ]);
+        run_git(&["tag", "v0.1.0"]);
+
+        run_git(&[
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-m",
+            "fix: whatever",
+        ]);
+        let v0_9_0 = run_git(&["rev-parse", "HEAD"]);
+        run_git(&["tag", "v0.9.0"]);
+
+        run_git(&[
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-m",
+            "doc: stuff",
+        ]);
+        let v0_10_0 = run_git(&["rev-parse", "HEAD"]);
+        run_git(&["tag", "v0.10.0"]);
+
+        let config_path = path.join("cliff.toml");
+        fs::write(&config_path, EmbeddedConfig::get_config()?)?;
+
+        let repo = Repository::init(path.to_path_buf())?;
+        let config = EmbeddedConfig::parse()?;
+
+        let latest_args = Opt::parse_from([
+            "git-cliff",
+            "--topo-order",
+            "--latest",
+            "--offline",
+            "--config",
+            config_path.to_str().expect("valid utf-8 config path"),
+            "--repository",
+            path.to_str().expect("valid utf-8 repo path"),
+        ]);
+        assert_eq!(
+            determine_commit_range(&latest_args, &config, &repo)?,
+            Some(format!("{v0_9_0}..{v0_10_0}")),
+        );
+
+        let unreleased_args = Opt::parse_from([
+            "git-cliff",
+            "--topo-order",
+            "--unreleased",
+            "--offline",
+            "--config",
+            config_path.to_str().expect("valid utf-8 config path"),
+            "--repository",
+            path.to_str().expect("valid utf-8 repo path"),
+        ]);
+        assert_eq!(
+            determine_commit_range(&unreleased_args, &config, &repo)?,
+            Some(format!("{v0_10_0}..HEAD")),
+        );
+
+        let latest_changelog = run_with_changelog_modifier(latest_args, |_| Ok(()))?;
+        assert_eq!(latest_changelog.releases.len(), 1);
+        assert_eq!(
+            latest_changelog.releases[0].version.as_deref(),
+            Some("v0.10.0")
+        );
+        assert_eq!(latest_changelog.releases[0].commits.len(), 1);
+
+        let unreleased_changelog = run_with_changelog_modifier(unreleased_args, |_| Ok(()))?;
+        assert!(
+            unreleased_changelog
+                .releases
+                .iter()
+                .all(|release| release.version.is_none() && release.commits.is_empty()),
+            "HEAD is tagged v0.10.0 so --unreleased must contain no tagged releases or commits: \
+             {:?}",
+            unreleased_changelog.releases
+        );
+        Ok(())
+    }
 }
