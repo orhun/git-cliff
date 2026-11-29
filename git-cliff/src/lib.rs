@@ -1088,34 +1088,26 @@ mod tests {
         Ok(())
     }
 
-    fn run_git(dir: &Path, args: &[&str], env_vars: &[(&str, &str)]) {
-        let mut cmd = std::process::Command::new("git");
-        cmd.args(args).current_dir(dir);
-        for (k, v) in env_vars {
-            cmd.env(k, v);
-        }
-        let output = cmd.output().expect("failed to execute git");
-        assert!(
-            output.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
-        );
+    const DAY_1: i64 = 1_704_067_200; // 2024-01-01T00:00:00Z
+    const DAY_2: i64 = 1_704_153_600; // 2024-01-02T00:00:00Z
+    const DAY_2_PLUS_1H: i64 = 1_704_157_200; // 2024-01-02T01:00:00Z
+    const DAY_3: i64 = 1_704_240_000; // 2024-01-03T00:00:00Z
+    const DAY_4: i64 = 1_704_326_400; // 2024-01-04T00:00:00Z
+
+    struct TestRepo {
+        dir: TempDir,
+        repo: git2::Repository,
+        head: Option<git2::Oid>,
     }
 
-    fn init_test_repo() -> TempDir {
-        let dir = TempDir::with_prefix("git-cliff-multi-tag-").expect("failed to create temp dir");
-        run_git(dir.path(), &["init"], &[]);
-        run_git(dir.path(), &["config", "user.name", "test"], &[]);
-        run_git(
-            dir.path(),
-            &["config", "user.email", "test@example.com"],
-            &[],
-        );
-        run_git(dir.path(), &["config", "tag.gpgsign", "false"], &[]);
-        fs::write(
-            dir.path().join("cliff.toml"),
-            r#"
+    impl TestRepo {
+        fn new() -> Self {
+            let dir =
+                TempDir::with_prefix("git-cliff-multi-tag-").expect("failed to create temp dir");
+            let repo = git2::Repository::init(dir.path()).expect("failed to init git repo");
+            fs::write(
+                dir.path().join("cliff.toml"),
+                r#"
 [changelog]
 body = """
 {% if version %}## {{ version }}{% else %}## unreleased{% endif %}
@@ -1132,9 +1124,75 @@ commit_parsers = [
     { message = ".*", group = "Other" },
 ]
 "#,
-        )
-        .expect("failed to write cliff.toml");
-        dir
+            )
+            .expect("failed to write cliff.toml");
+            Self {
+                dir,
+                repo,
+                head: None,
+            }
+        }
+
+        fn path(&self) -> &Path {
+            self.dir.path()
+        }
+
+        fn commit(&mut self, message: &str, timestamp: i64) -> git2::Oid {
+            let tree_id = self
+                .repo
+                .index()
+                .expect("failed to open index")
+                .write_tree()
+                .expect("failed to write tree");
+            let tree = self.repo.find_tree(tree_id).expect("failed to find tree");
+            let time = git2::Time::new(timestamp, 0);
+            let signature = git2::Signature::new("test", "test@example.com", &time)
+                .expect("failed to build signature");
+            let parents: Vec<_> = self
+                .head
+                .map(|id| self.repo.find_commit(id).expect("failed to find parent"))
+                .into_iter()
+                .collect();
+            let parent_refs: Vec<_> = parents.iter().collect();
+            let oid = self
+                .repo
+                .commit(
+                    Some("HEAD"),
+                    &signature,
+                    &signature,
+                    message,
+                    &tree,
+                    &parent_refs,
+                )
+                .expect("failed to create commit");
+            self.head = Some(oid);
+            oid
+        }
+
+        fn tag_lightweight(&self, name: &str) {
+            let oid = self.head.expect("cannot tag before creating a commit");
+            let target = self
+                .repo
+                .find_object(oid, None)
+                .expect("failed to find commit object");
+            self.repo
+                .tag_lightweight(name, &target, false)
+                .expect("failed to create lightweight tag");
+        }
+
+        fn tag_annotated(&self, name: &str, message: &str, timestamp: i64) {
+            let oid = self.head.expect("cannot tag before creating a commit");
+            let target = self
+                .repo
+                .find_object(oid, None)
+                .expect("failed to find commit object");
+            let time = git2::Time::new(timestamp, 0);
+            let tagger = git2::Signature::new("test", "test@example.com", &time)
+                .expect("failed to build tagger signature");
+            self.repo
+                .tag(name, &target, &tagger, message, false)
+                .expect("failed to create annotated tag");
+        }
     }
 
     fn run_cliff_in_repo(dir: &Path, extra_args: &[&str]) -> Result<Changelog<'static>> {
@@ -1156,27 +1214,13 @@ commit_parsers = [
 
     #[test]
     fn multiple_tags_on_single_commit_generate_separate_releases() -> Result<()> {
-        let dir = init_test_repo();
-        let path = dir.path();
+        let mut repo = TestRepo::new();
 
-        run_git(
-            path,
-            &[
-                "commit",
-                "--allow-empty",
-                "--no-gpg-sign",
-                "-m",
-                "feat: dual release",
-            ],
-            &[
-                ("GIT_AUTHOR_DATE", "2024-01-01T00:00:00Z"),
-                ("GIT_COMMITTER_DATE", "2024-01-01T00:00:00Z"),
-            ],
-        );
-        run_git(path, &["tag", "pkg-a/v1.0.0"], &[]);
-        run_git(path, &["tag", "pkg-b/v1.0.0"], &[]);
+        repo.commit("feat: dual release", DAY_1);
+        repo.tag_lightweight("pkg-a/v1.0.0");
+        repo.tag_lightweight("pkg-b/v1.0.0");
 
-        let changelog = run_cliff_in_repo(path, &[])?;
+        let changelog = run_cliff_in_repo(repo.path(), &[])?;
         let versions: Vec<_> = changelog
             .releases
             .iter()
@@ -1190,43 +1234,16 @@ commit_parsers = [
 
     #[test]
     fn multiple_tags_on_single_commit_with_ignore_tags() -> Result<()> {
-        let dir = init_test_repo();
-        let path = dir.path();
+        let mut repo = TestRepo::new();
 
-        run_git(
-            path,
-            &[
-                "commit",
-                "--allow-empty",
-                "--no-gpg-sign",
-                "-m",
-                "feat: beta 1",
-            ],
-            &[
-                ("GIT_AUTHOR_DATE", "2024-01-01T00:00:00Z"),
-                ("GIT_COMMITTER_DATE", "2024-01-01T00:00:00Z"),
-            ],
-        );
-        run_git(path, &["tag", "v1.0.0-rc.1"], &[]);
+        repo.commit("feat: beta 1", DAY_1);
+        repo.tag_lightweight("v1.0.0-rc.1");
 
-        run_git(
-            path,
-            &[
-                "commit",
-                "--allow-empty",
-                "--no-gpg-sign",
-                "-m",
-                "feat: final",
-            ],
-            &[
-                ("GIT_AUTHOR_DATE", "2024-01-02T00:00:00Z"),
-                ("GIT_COMMITTER_DATE", "2024-01-02T00:00:00Z"),
-            ],
-        );
-        run_git(path, &["tag", "v1.0.0-rc.2"], &[]);
-        run_git(path, &["tag", "v1.0.0"], &[]);
+        repo.commit("feat: final", DAY_2);
+        repo.tag_lightweight("v1.0.0-rc.2");
+        repo.tag_lightweight("v1.0.0");
 
-        let changelog = run_cliff_in_repo(path, &["--ignore-tags", ".*-rc.*"])?;
+        let changelog = run_cliff_in_repo(repo.path(), &["--ignore-tags", ".*-rc.*"])?;
         let versions: Vec<_> = changelog
             .releases
             .iter()
@@ -1239,26 +1256,12 @@ commit_parsers = [
 
     #[test]
     fn tag_flag_on_commit_that_already_has_different_tag() -> Result<()> {
-        let dir = init_test_repo();
-        let path = dir.path();
+        let mut repo = TestRepo::new();
 
-        run_git(
-            path,
-            &[
-                "commit",
-                "--allow-empty",
-                "--no-gpg-sign",
-                "-m",
-                "feat: shared change",
-            ],
-            &[
-                ("GIT_AUTHOR_DATE", "2024-01-01T00:00:00Z"),
-                ("GIT_COMMITTER_DATE", "2024-01-01T00:00:00Z"),
-            ],
-        );
-        run_git(path, &["tag", "math/v1.0.0-rc.0"], &[]);
+        repo.commit("feat: shared change", DAY_1);
+        repo.tag_lightweight("math/v1.0.0-rc.0");
 
-        let changelog = run_cliff_in_repo(path, &["--tag", "log/v0.1.0"])?;
+        let changelog = run_cliff_in_repo(repo.path(), &["--tag", "log/v0.1.0"])?;
         let versions: Vec<_> = changelog
             .releases
             .iter()
@@ -1270,44 +1273,17 @@ commit_parsers = [
 
     #[test]
     fn current_flag_with_multiple_tags_and_tag_pattern() -> Result<()> {
-        let dir = init_test_repo();
-        let path = dir.path();
+        let mut repo = TestRepo::new();
 
-        run_git(
-            path,
-            &[
-                "commit",
-                "--allow-empty",
-                "--no-gpg-sign",
-                "-m",
-                "feat: baseline",
-            ],
-            &[
-                ("GIT_AUTHOR_DATE", "2024-01-01T00:00:00Z"),
-                ("GIT_COMMITTER_DATE", "2024-01-01T00:00:00Z"),
-            ],
-        );
-        run_git(path, &["tag", "Proj1-1.0.0"], &[]);
-        run_git(path, &["tag", "Proj2-1.0.0"], &[]);
+        repo.commit("feat: baseline", DAY_1);
+        repo.tag_lightweight("Proj1-1.0.0");
+        repo.tag_lightweight("Proj2-1.0.0");
 
-        run_git(
-            path,
-            &[
-                "commit",
-                "--allow-empty",
-                "--no-gpg-sign",
-                "-m",
-                "fix: second",
-            ],
-            &[
-                ("GIT_AUTHOR_DATE", "2024-01-02T00:00:00Z"),
-                ("GIT_COMMITTER_DATE", "2024-01-02T00:00:00Z"),
-            ],
-        );
-        run_git(path, &["tag", "Proj1-2.0.0"], &[]);
-        run_git(path, &["tag", "Proj2-2.0.0"], &[]);
+        repo.commit("fix: second", DAY_2);
+        repo.tag_lightweight("Proj1-2.0.0");
+        repo.tag_lightweight("Proj2-2.0.0");
 
-        let changelog = run_cliff_in_repo(path, &["--current", "--tag-pattern", "^Proj2-"])?;
+        let changelog = run_cliff_in_repo(repo.path(), &["--current", "--tag-pattern", "^Proj2-"])?;
         let versions: Vec<_> = changelog
             .releases
             .iter()
@@ -1323,65 +1299,25 @@ commit_parsers = [
         );
 
         // An untagged commit on top of tagged commits still fails `--current`.
-        run_git(
-            path,
-            &[
-                "commit",
-                "--allow-empty",
-                "--no-gpg-sign",
-                "-m",
-                "feat: untagged",
-            ],
-            &[
-                ("GIT_AUTHOR_DATE", "2024-01-03T00:00:00Z"),
-                ("GIT_COMMITTER_DATE", "2024-01-03T00:00:00Z"),
-            ],
-        );
-        let err = run_cliff_in_repo(path, &["--current", "--tag-pattern", "^Proj2-"]);
+        repo.commit("feat: untagged", DAY_3);
+        let err = run_cliff_in_repo(repo.path(), &["--current", "--tag-pattern", "^Proj2-"]);
         assert!(err.is_err());
         Ok(())
     }
 
     #[test]
     fn multiple_tags_on_single_commit_with_skip_and_count_tags() -> Result<()> {
-        let dir = init_test_repo();
-        let path = dir.path();
+        let mut repo = TestRepo::new();
 
-        run_git(
-            path,
-            &[
-                "commit",
-                "--allow-empty",
-                "--no-gpg-sign",
-                "-m",
-                "feat: initial",
-            ],
-            &[
-                ("GIT_AUTHOR_DATE", "2024-01-01T00:00:00Z"),
-                ("GIT_COMMITTER_DATE", "2024-01-01T00:00:00Z"),
-            ],
-        );
-        run_git(path, &["tag", "v0.1.0"], &[]);
+        repo.commit("feat: initial", DAY_1);
+        repo.tag_lightweight("v0.1.0");
 
-        run_git(
-            path,
-            &[
-                "commit",
-                "--allow-empty",
-                "--no-gpg-sign",
-                "-m",
-                "feat: release",
-            ],
-            &[
-                ("GIT_AUTHOR_DATE", "2024-01-02T00:00:00Z"),
-                ("GIT_COMMITTER_DATE", "2024-01-02T00:00:00Z"),
-            ],
-        );
-        run_git(path, &["tag", "v1.0.0-beta.1"], &[]);
-        run_git(path, &["tag", "v1.0.0"], &[]);
+        repo.commit("feat: release", DAY_2);
+        repo.tag_lightweight("v1.0.0-beta.1");
+        repo.tag_lightweight("v1.0.0");
 
         // Skipping beta tag keeps the co-located stable release and re-links its previous.
-        let skipped = run_cliff_in_repo(path, &["--skip-tags", ".*-beta.*"])?;
+        let skipped = run_cliff_in_repo(repo.path(), &["--skip-tags", ".*-beta.*"])?;
         let versions: Vec<_> = skipped
             .releases
             .iter()
@@ -1397,7 +1333,7 @@ commit_parsers = [
         );
 
         // Counting only stable tags drops the co-located beta tag without dropping v1.0.0.
-        let counted = run_cliff_in_repo(path, &["--count-tags", r"^v\d+\.\d+\.\d+$"])?;
+        let counted = run_cliff_in_repo(repo.path(), &["--count-tags", r"^v\d+\.\d+\.\d+$"])?;
         let counted_versions: Vec<_> = counted
             .releases
             .iter()
@@ -1409,85 +1345,21 @@ commit_parsers = [
 
     #[test]
     fn multiple_tags_mixed_annotated_lightweight_across_commits() -> Result<()> {
-        let dir = init_test_repo();
-        let path = dir.path();
+        let mut repo = TestRepo::new();
 
-        run_git(
-            path,
-            &[
-                "commit",
-                "--allow-empty",
-                "--no-gpg-sign",
-                "-m",
-                "feat: first",
-            ],
-            &[
-                ("GIT_AUTHOR_DATE", "2024-01-01T00:00:00Z"),
-                ("GIT_COMMITTER_DATE", "2024-01-01T00:00:00Z"),
-            ],
-        );
-        run_git(path, &["tag", "v0.1.0"], &[]);
+        repo.commit("feat: first", DAY_1);
+        repo.tag_lightweight("v0.1.0");
 
-        run_git(
-            path,
-            &[
-                "commit",
-                "--allow-empty",
-                "--no-gpg-sign",
-                "-m",
-                "feat: shared",
-            ],
-            &[
-                ("GIT_AUTHOR_DATE", "2024-01-02T00:00:00Z"),
-                ("GIT_COMMITTER_DATE", "2024-01-02T00:00:00Z"),
-            ],
-        );
-        run_git(path, &["tag", "pkg-a/v1.0.0"], &[]);
-        run_git(
-            path,
-            &[
-                "tag",
-                "-a",
-                "pkg-b/v1.0.0",
-                "--no-sign",
-                "-m",
-                "pkg-b notes",
-            ],
-            &[("GIT_COMMITTER_DATE", "2024-01-02T01:00:00Z")],
-        );
+        repo.commit("feat: shared", DAY_2);
+        repo.tag_lightweight("pkg-a/v1.0.0");
+        repo.tag_annotated("pkg-b/v1.0.0", "pkg-b notes", DAY_2_PLUS_1H);
 
-        run_git(
-            path,
-            &[
-                "commit",
-                "--allow-empty",
-                "--no-gpg-sign",
-                "-m",
-                "fix: followup",
-            ],
-            &[
-                ("GIT_AUTHOR_DATE", "2024-01-03T00:00:00Z"),
-                ("GIT_COMMITTER_DATE", "2024-01-03T00:00:00Z"),
-            ],
-        );
-        run_git(path, &["tag", "v0.2.0"], &[]);
+        repo.commit("fix: followup", DAY_3);
+        repo.tag_lightweight("v0.2.0");
 
-        run_git(
-            path,
-            &[
-                "commit",
-                "--allow-empty",
-                "--no-gpg-sign",
-                "-m",
-                "feat: wip",
-            ],
-            &[
-                ("GIT_AUTHOR_DATE", "2024-01-04T00:00:00Z"),
-                ("GIT_COMMITTER_DATE", "2024-01-04T00:00:00Z"),
-            ],
-        );
+        repo.commit("feat: wip", DAY_4);
 
-        let changelog = run_cliff_in_repo(path, &[])?;
+        let changelog = run_cliff_in_repo(repo.path(), &[])?;
         let versions: Vec<_> = changelog
             .releases
             .iter()
@@ -1530,8 +1402,8 @@ commit_parsers = [
         );
 
         // Passing `--tag` with an already-existing tag name on HEAD does not duplicate it.
-        run_git(path, &["tag", "v0.3.0"], &[]);
-        let same_tag = run_cliff_in_repo(path, &["--tag", "v0.3.0"])?;
+        repo.tag_lightweight("v0.3.0");
+        let same_tag = run_cliff_in_repo(repo.path(), &["--tag", "v0.3.0"])?;
         let count_v030 = same_tag
             .releases
             .iter()
@@ -1541,8 +1413,8 @@ commit_parsers = [
 
         // `--latest` when the latest commit has multiple tags still includes that commit's
         // releases.
-        run_git(path, &["tag", "pkg-a/v1.1.0"], &[]);
-        let latest = run_cliff_in_repo(path, &["--latest"])?;
+        repo.tag_lightweight("pkg-a/v1.1.0");
+        let latest = run_cliff_in_repo(repo.path(), &["--latest"])?;
         let latest_versions: Vec<_> = latest
             .releases
             .iter()
