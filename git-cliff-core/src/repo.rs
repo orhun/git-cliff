@@ -670,8 +670,8 @@ impl Repository {
                 }
                 ancestors.sort_unstable();
                 ancestors.dedup();
-                for anc in ancestors {
-                    dependents[anc].push(node);
+                for ancestor in ancestors {
+                    dependents[ancestor].push(node);
                     in_degree[node] += 1;
                 }
                 nearest_tagged.insert(oid, Rc::from([node]));

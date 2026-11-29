@@ -1043,60 +1043,49 @@ mod tests {
 
     #[test]
     fn topo_order_latest_and_unreleased_use_topological_tag_order() -> Result<()> {
-        use std::process::Command;
-
         use clap::Parser;
+        use git2::{Oid, Repository as Git2Repository, Signature, Time};
 
         let temp_dir = TempDir::with_prefix("git-cliff-")?;
         let path = temp_dir.path();
-        let run_git = |args: &[&str]| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(path)
-                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
-                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
-                .output()
-                .expect("failed to execute git");
-            assert!(
-                output.status.success(),
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        let git_repo = Git2Repository::init(path)?;
+        let tree_id = git_repo.index()?.write_tree()?;
+        let tree = git_repo.find_tree(tree_id)?;
+        let time = Time::new(1_700_000_000, 0);
+        let signature = Signature::new("test", "test@example.invalid", &time)?;
+
+        let commit = |parent: Option<Oid>, message: &str| -> Result<Oid> {
+            let parents: Vec<_> = parent
+                .map(|id| git_repo.find_commit(id))
+                .transpose()?
+                .into_iter()
+                .collect();
+            let parent_refs: Vec<_> = parents.iter().collect();
+            Ok(git_repo.commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                message,
+                &tree,
+                &parent_refs,
+            )?)
+        };
+        let tag = |oid: Oid, name: &str| -> Result<()> {
+            let target = git_repo.find_object(oid, None)?;
+            git_repo.tag_lightweight(name, &target, false)?;
+            Ok(())
         };
 
-        run_git(&["init"]);
-        run_git(&["config", "user.email", "test@example.invalid"]);
-        run_git(&["config", "user.name", "test"]);
+        let first = commit(None, "feat: new")?;
+        tag(first, "v0.1.0")?;
 
-        run_git(&[
-            "commit",
-            "--allow-empty",
-            "--no-gpg-sign",
-            "-m",
-            "feat: new",
-        ]);
-        run_git(&["tag", "v0.1.0"]);
+        let second = commit(Some(first), "fix: whatever")?;
+        let v0_9_0 = second.to_string();
+        tag(second, "v0.9.0")?;
 
-        run_git(&[
-            "commit",
-            "--allow-empty",
-            "--no-gpg-sign",
-            "-m",
-            "fix: whatever",
-        ]);
-        let v0_9_0 = run_git(&["rev-parse", "HEAD"]);
-        run_git(&["tag", "v0.9.0"]);
-
-        run_git(&[
-            "commit",
-            "--allow-empty",
-            "--no-gpg-sign",
-            "-m",
-            "doc: stuff",
-        ]);
-        let v0_10_0 = run_git(&["rev-parse", "HEAD"]);
-        run_git(&["tag", "v0.10.0"]);
+        let third = commit(Some(second), "doc: stuff")?;
+        let v0_10_0 = third.to_string();
+        tag(third, "v0.10.0")?;
 
         let config_path = path.join("cliff.toml");
         fs::write(&config_path, EmbeddedConfig::get_config()?)?;
