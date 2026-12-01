@@ -663,20 +663,25 @@ pub fn run_with_changelog_modifier<'a>(
     // is found. The filesystem is only consulted once `--config-url` and the
     // built-in configurations have been ruled out, so that naming a built-in
     // configuration does not report a missing file.
+    let style = args.style.as_deref();
     let mut config = if let Some(url) = &args.config_url {
         tracing::debug!("Using configuration file from: {url}");
         #[cfg(feature = "remote")]
         {
-            reqwest::blocking::get(url.clone())?
+            let contents = reqwest::blocking::get(url.clone())?
                 .error_for_status()?
-                .text()?
-                .parse()?
+                .text()?;
+            Config::parse_with_style(&contents, style)?
         }
         #[cfg(not(feature = "remote"))]
         unreachable!("This option is not available without the 'remote' build-time feature");
     } else if let Some(Ok((config, name))) = builtin_config {
         tracing::info!("Using built-in configuration file: {name}");
-        config
+        if style.is_some() {
+            Config::parse_with_style(&BuiltinConfig::get_config(name)?, style)?
+        } else {
+            config
+        }
     } else if let Some(config_path) = config_path::resolve_config_path(
         args.config.as_deref(),
         args.workdir.as_deref(),
@@ -687,9 +692,9 @@ pub fn run_with_changelog_modifier<'a>(
         {
             tracing::info!("Using configuration from: {}", config_path.display());
         }
-        Config::load(&config_path)?
+        Config::load_with_style(&config_path, style)?
     } else if let Some(contents) = Config::read_from_manifest()? {
-        contents.parse()?
+        Config::parse_with_style(&contents, style)?
     } else {
         #[allow(clippy::unnecessary_debug_formatting)]
         if !args.context {
@@ -698,7 +703,7 @@ pub fn run_with_changelog_modifier<'a>(
                 args.config.as_deref().unwrap_or(Path::new(DEFAULT_CONFIG))
             );
         }
-        EmbeddedConfig::parse()?
+        Config::parse_with_style(&EmbeddedConfig::get_config()?, style)?
     };
 
     // Update the configuration based on command line arguments and vice versa.
