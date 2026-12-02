@@ -253,6 +253,10 @@ macro_rules! update_release_metadata {
                                         existing.pr_title = commit.$remote.pr_title.clone();
                                         existing.pr_labels = commit.$remote.pr_labels.clone();
                                     }
+                                } else if existing.pr_number.is_none() {
+                                    existing.pr_number = Some(pr_num);
+                                    existing.pr_title = commit.$remote.pr_title.clone();
+                                    existing.pr_labels = commit.$remote.pr_labels.clone();
                                 }
                             }
                         } else {
@@ -269,8 +273,9 @@ macro_rules! update_release_metadata {
                                 pr_labels: commit.$remote.pr_labels.clone(),
                                 is_first_time: false,
                             });
-                            if let (Some(username), Some(timestamp)) =
-                                (&commit.$remote.username, v.timestamp())
+                            if commit.$remote.pr_number.is_some() &&
+                                let (Some(username), Some(timestamp)) =
+                                    (&commit.$remote.username, v.timestamp())
                             {
                                 first_contribution.insert(username.clone(), timestamp);
                             }

@@ -1210,6 +1210,155 @@ mod test {
         Ok(())
     }
 
+    #[cfg(feature = "github")]
+    #[test]
+    fn update_github_metadata_sets_pr_when_first_commit_has_no_pr() -> Result<()> {
+        use crate::remote::github::{
+            GitHubCommit, GitHubCommitAuthor, GitHubCommitDetails, GitHubCommitDetailsAuthor,
+            GitHubPullRequest, PullRequestLabel,
+        };
+
+        // First-seen commit for `alice` has an earlier timestamp and no PR,
+        // followed by a later-timestamped PR commit and an earlier PR commit.
+        // The non-PR commit must not block `pr_number`/`pr_title`/`pr_labels`
+        // from being populated by the earliest PR commit.
+        let alice_no_pr = String::from("1111111111111111111111111111111111111111");
+        let alice_later_pr = String::from("2222222222222222222222222222222222222222");
+        let alice_earlier_pr = String::from("3333333333333333333333333333333333333333");
+        // First-seen commit for `bob` has no PR, followed by a PR commit with
+        // no timestamp. `pr_number`/`pr_title`/`pr_labels` should still be set.
+        let bob_no_pr = String::from("4444444444444444444444444444444444444444");
+        let bob_pr_no_ts = String::from("5555555555555555555555555555555555555555");
+
+        let mut release = Release {
+            version: Some(String::from("1.0.0")),
+            commits: vec![
+                Commit::from(format!("{alice_no_pr} direct commit")),
+                Commit::from(format!("{alice_later_pr} second pr")),
+                Commit::from(format!("{alice_earlier_pr} first pr")),
+                Commit::from(format!("{bob_no_pr} direct commit")),
+                Commit::from(format!("{bob_pr_no_ts} pr without timestamp")),
+            ],
+            ..Default::default()
+        };
+        release.update_github_metadata(
+            vec![
+                Box::new(GitHubCommit {
+                    sha: alice_no_pr,
+                    author: Some(GitHubCommitAuthor {
+                        login: Some(String::from("alice")),
+                    }),
+                    commit: Some(GitHubCommitDetails {
+                        author: GitHubCommitDetailsAuthor {
+                            date: String::from("2024-01-01T10:00:00+00:00"),
+                        },
+                    }),
+                }) as Box<dyn RemoteCommit>,
+                Box::new(GitHubCommit {
+                    sha: alice_later_pr.clone(),
+                    author: Some(GitHubCommitAuthor {
+                        login: Some(String::from("alice")),
+                    }),
+                    commit: Some(GitHubCommitDetails {
+                        author: GitHubCommitDetailsAuthor {
+                            date: String::from("2024-01-03T10:00:00+00:00"),
+                        },
+                    }),
+                }) as Box<dyn RemoteCommit>,
+                Box::new(GitHubCommit {
+                    sha: alice_earlier_pr.clone(),
+                    author: Some(GitHubCommitAuthor {
+                        login: Some(String::from("alice")),
+                    }),
+                    commit: Some(GitHubCommitDetails {
+                        author: GitHubCommitDetailsAuthor {
+                            date: String::from("2024-01-02T10:00:00+00:00"),
+                        },
+                    }),
+                }) as Box<dyn RemoteCommit>,
+                Box::new(GitHubCommit {
+                    sha: bob_no_pr,
+                    author: Some(GitHubCommitAuthor {
+                        login: Some(String::from("bob")),
+                    }),
+                    commit: Some(GitHubCommitDetails {
+                        author: GitHubCommitDetailsAuthor {
+                            date: String::from("2024-01-01T10:00:00+00:00"),
+                        },
+                    }),
+                }) as Box<dyn RemoteCommit>,
+                Box::new(GitHubCommit {
+                    sha: bob_pr_no_ts.clone(),
+                    author: Some(GitHubCommitAuthor {
+                        login: Some(String::from("bob")),
+                    }),
+                    commit: None,
+                }) as Box<dyn RemoteCommit>,
+            ],
+            vec![
+                Box::new(GitHubPullRequest {
+                    user: Some(GitHubCommitAuthor {
+                        login: Some(String::from("alice")),
+                    }),
+                    title: Some(String::from("second pull request")),
+                    number: 200,
+                    merge_commit_sha: Some(alice_later_pr),
+                    labels: vec![PullRequestLabel {
+                        name: String::from("chore"),
+                    }],
+                }) as Box<dyn RemotePullRequest>,
+                Box::new(GitHubPullRequest {
+                    user: Some(GitHubCommitAuthor {
+                        login: Some(String::from("alice")),
+                    }),
+                    title: Some(String::from("first pull request")),
+                    number: 100,
+                    merge_commit_sha: Some(alice_earlier_pr),
+                    labels: vec![PullRequestLabel {
+                        name: String::from("enhancement"),
+                    }],
+                }) as Box<dyn RemotePullRequest>,
+                Box::new(GitHubPullRequest {
+                    user: Some(GitHubCommitAuthor {
+                        login: Some(String::from("bob")),
+                    }),
+                    title: Some(String::from("pr without timestamp")),
+                    number: 300,
+                    merge_commit_sha: Some(bob_pr_no_ts),
+                    labels: vec![PullRequestLabel {
+                        name: String::from("bug"),
+                    }],
+                }) as Box<dyn RemotePullRequest>,
+            ],
+        )?;
+
+        assert_eq!(release.github.contributors.len(), 2);
+
+        let alice = release
+            .github
+            .contributors
+            .iter()
+            .find(|c| c.username.as_deref() == Some("alice"))
+            .expect("alice contributor missing");
+        assert_eq!(alice.pr_numbers, vec![100, 200]);
+        assert_eq!(alice.pr_number, Some(100));
+        assert_eq!(alice.pr_title.as_deref(), Some("first pull request"));
+        assert_eq!(alice.pr_labels, vec![String::from("enhancement")]);
+
+        let bob = release
+            .github
+            .contributors
+            .iter()
+            .find(|c| c.username.as_deref() == Some("bob"))
+            .expect("bob contributor missing");
+        assert_eq!(bob.pr_numbers, vec![300]);
+        assert_eq!(bob.pr_number, Some(300));
+        assert_eq!(bob.pr_title.as_deref(), Some("pr without timestamp"));
+        assert_eq!(bob.pr_labels, vec![String::from("bug")]);
+
+        Ok(())
+    }
+
     #[cfg(feature = "gitlab")]
     #[test]
     fn update_gitlab_metadata() -> Result<()> {
