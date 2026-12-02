@@ -43,6 +43,7 @@ impl Template {
         }
 
         tera.register_filter("upper_first", Self::upper_first_filter);
+        tera.register_filter("trim_prefix", Self::trim_prefix);
         tera.register_filter("split_regex", Self::split_regex);
         tera.register_filter("replace_regex", Self::replace_regex);
         tera.register_filter("find_regex", Self::find_regex);
@@ -115,6 +116,38 @@ impl Template {
             .map(|(group, commits)| json!({ "group": group, "commits": commits }))
             .collect();
         Ok(tera::to_value(result)?)
+    }
+
+    /// Removes `pat` from the start of a string when it is a standalone prefix.
+    ///
+    /// The prefix is removed only when the rest is empty or starts with a
+    /// non-letter. `v1.2.3 | trim_prefix(pat="v")` is `1.2.3`, while
+    /// `version/1.0.16 | trim_prefix(pat="v")` and
+    /// `release-abc | trim_prefix(pat="release-")` stay unchanged.
+    /// `trim_start_matches(pat="v")` strips a leading `v` even when it begins
+    /// a word (`version/1.0.16` becomes `ersion/1.0.16`) and repeats, so
+    /// `vv1.2.3` collapses to `1.2.3`. This filter leaves `vv1.2.3` unchanged.
+    fn trim_prefix(value: &Value, args: &HashMap<String, Value>) -> TeraResult<Value> {
+        let s = tera::try_get_value!("trim_prefix", "value", String, value);
+        let pat = match args.get("pat") {
+            Some(pat) => tera::try_get_value!("trim_prefix", "pat", String, pat),
+            None => {
+                return Err(tera::Error::msg(
+                    "Filter `trim_prefix` expected an arg called `pat`",
+                ));
+            }
+        };
+        if pat.is_empty() {
+            return Ok(tera::to_value(&s)?);
+        }
+        // An empty remainder, or one that does not continue the prefix as a
+        // word (`v1.2.3`, not `version/...`), is the prefix to remove.
+        if let Some(rest) = s.strip_prefix(&pat) &&
+            !rest.starts_with(|c: char| c.is_alphabetic())
+        {
+            return Ok(tera::to_value(rest)?);
+        }
+        Ok(tera::to_value(&s)?)
     }
 
     /// Filter for making the first character of a string uppercase.
@@ -524,6 +557,41 @@ mod test {
         let r = template.render(&release, Option::<HashMap<&str, String>>::None.as_ref(), &[
         ])?;
         assert_eq!("Hello", r);
+        Ok(())
+    }
+
+    #[test]
+    fn test_trim_prefix_filter() -> Result<()> {
+        let release = get_fake_release_data();
+        let render = |template: &str| -> Result<String> {
+            let template = Template::new("test", template.to_string(), true)?;
+            template.render(&release, Option::<HashMap<&str, String>>::None.as_ref(), &[
+            ])
+        };
+
+        assert_eq!("1.2.3", render("{{ 'v1.2.3' | trim_prefix(pat='v') }}")?);
+        assert_eq!(
+            "version/1.0.16",
+            render("{{ 'version/1.0.16' | trim_prefix(pat='v') }}")?
+        );
+        assert_eq!(
+            "version-1.2.3",
+            render("{{ 'version-1.2.3' | trim_prefix(pat='v') }}")?
+        );
+        assert_eq!("1.2.3", render("{{ '1.2.3' | trim_prefix(pat='v') }}")?);
+        assert_eq!("V1.2.3", render("{{ 'V1.2.3' | trim_prefix(pat='v') }}")?);
+        assert_eq!(
+            "1.2.3",
+            render("{{ 'alpha-1.2.3' | trim_prefix(pat='alpha-') }}")?
+        );
+
+        let missing_pat = Template::new("test", "{{ 'v1.2.3' | trim_prefix }}".to_string(), true)?;
+        assert!(
+            missing_pat
+                .render(&release, Option::<HashMap<&str, String>>::None.as_ref(), &[
+                ])
+                .is_err()
+        );
         Ok(())
     }
 

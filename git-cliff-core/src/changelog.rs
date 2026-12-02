@@ -1672,6 +1672,53 @@ mod test {
         Ok(())
     }
 
+    /// Regression for <https://github.com/orhun/git-cliff/issues/1291>.
+    ///
+    /// The default body template strips a leading `v` from versions such as
+    /// `v1.2.3`, but a tag named `version/1.0.16` must stay intact.
+    #[test]
+    fn default_template_preserves_version_tag_prefix() -> Result<()> {
+        fn render(version: &str) -> Result<String> {
+            let mut config = crate::embed::EmbeddedConfig::parse()?;
+            config.remote.offline = true;
+            let release = Release {
+                version: Some(version.to_string()),
+                commits: vec![Commit::new(
+                    String::from("abcdef1"),
+                    String::from("fix: keep the tag name"),
+                )],
+                timestamp: Some(1_724_198_400),
+                ..Default::default()
+            };
+            let changelog = Changelog::new(vec![release], config, None)?;
+            let mut out = Vec::new();
+            changelog.generate(&mut out)?;
+            Ok(String::from_utf8(out).expect("changelog output should be valid utf-8"))
+        }
+
+        let version_tag = render("version/1.0.16")?;
+        assert!(
+            version_tag.contains("[version/1.0.16]"),
+            "default template mangled the tag prefix:\n{version_tag}"
+        );
+        assert!(
+            !version_tag.contains("[ersion/"),
+            "default template stripped a non-version v prefix:\n{version_tag}"
+        );
+
+        let v_prefix = render("v1.2.3")?;
+        assert!(
+            v_prefix.contains("[1.2.3]"),
+            "default template should still drop a version v prefix:\n{v_prefix}"
+        );
+        assert!(
+            !v_prefix.contains("[v1.2.3]"),
+            "default template kept the version v prefix:\n{v_prefix}"
+        );
+
+        Ok(())
+    }
+
     #[test]
     fn changelog_generator_format() -> Result<()> {
         let (config, releases) = get_test_data();

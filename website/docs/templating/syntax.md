@@ -28,6 +28,14 @@ See the [Tera Documentation](https://keats.github.io/tera/#templates) for more i
     {{ "hello" | upper_first }} →  Hello
   ```
 
+- `trim_prefix`: Removes a prefix only when the rest is empty or starts with a non-letter. `v1.2.3 | trim_prefix(pat="v")` is `1.2.3`, and `release-abc | trim_prefix(pat="release-")` stays `release-abc`. `trim_start_matches(pat="v")` strips a leading `v` even when it begins a word, so `version/1.0.16` becomes `ersion/1.0.16`. It also repeats, collapsing `vv1.2.3` to `1.2.3`; `trim_prefix` leaves `vv1.2.3` unchanged.
+
+  ```jinja
+  {{ "v1.2.3" | trim_prefix(pat="v") }} →  1.2.3
+  {{ "version/1.0.16" | trim_prefix(pat="v") }} →  version/1.0.16
+  {{ "release-abc" | trim_prefix(pat="release-") }} →  release-abc
+  ```
+
 - `find_regex`: Finds all occurrences of a regex pattern in a string.
 
   ```jinja
