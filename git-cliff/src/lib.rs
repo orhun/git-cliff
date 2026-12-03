@@ -249,6 +249,7 @@ fn process_repository<'a>(
     let count_tags = config.git.count_tags.as_ref();
     let recurse_submodules = config.git.recurse_submodules.unwrap_or(false);
     let compute_commit_statistics = args.context || config.uses_commit_statistics()?;
+    let compute_commit_short_id = args.context || config.uses_commit_short_id()?;
     tags.retain(|_, tag| {
         let name = &tag.name;
 
@@ -448,6 +449,9 @@ fn process_repository<'a>(
     for git_commit in ordered_commits {
         let release = releases.last_mut().unwrap();
         let mut commit = Commit::from(git_commit);
+        if compute_commit_short_id {
+            commit.set_short_id(git_commit)?;
+        }
         if compute_commit_statistics {
             commit.statistics = match repository.commit_statistics(git_commit) {
                 Ok(statistics) => statistics,

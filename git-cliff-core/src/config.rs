@@ -626,20 +626,41 @@ impl Config {
             return Ok(true);
         }
 
+        self.templates_contain_variable(statistics::TEMPLATE_VARIABLES)
+    }
+
+    /// Returns whether the short commit ID is used by a changelog template or
+    /// commit parser.
+    pub fn uses_commit_short_id(&self) -> Result<bool> {
+        if self
+            .git
+            .commit_parsers
+            .iter()
+            .any(|parser| parser.field.as_deref() == Some("short_id"))
+        {
+            return Ok(true);
+        }
+
+        self.templates_contain_variable(&["commit.short_id"])
+    }
+
+    /// Returns whether the body, header or footer template contains one of
+    /// the given variables.
+    fn templates_contain_variable(&self, variables: &[&str]) -> Result<bool> {
         let trim = self.changelog.trim;
         let body_template = Template::new("body", self.changelog.body.clone(), trim)?;
-        if body_template.contains_variable(statistics::TEMPLATE_VARIABLES) {
+        if body_template.contains_variable(variables) {
             return Ok(true);
         }
         if let Some(header) = &self.changelog.header {
             let header_template = Template::new("header", header.clone(), trim)?;
-            if header_template.contains_variable(statistics::TEMPLATE_VARIABLES) {
+            if header_template.contains_variable(variables) {
                 return Ok(true);
             }
         }
         if let Some(footer) = &self.changelog.footer {
             let footer_template = Template::new("footer", footer.clone(), trim)?;
-            if footer_template.contains_variable(statistics::TEMPLATE_VARIABLES) {
+            if footer_template.contains_variable(variables) {
                 return Ok(true);
             }
         }
@@ -815,6 +836,25 @@ mod test {
         config.changelog.body = String::from("{{ version }}");
         config.changelog.footer = Some(String::from("{{ commit.statistics.additions }}"));
         assert!(config.uses_commit_statistics()?);
+
+        Ok(())
+    }
+
+    #[test]
+    fn detects_commit_short_id_usage() -> Result<()> {
+        let mut config = EmbeddedConfig::parse()?;
+        assert!(!config.uses_commit_short_id()?);
+
+        config.changelog.body =
+            String::from("{% for commit in commits %}{{ commit.short_id }}{% endfor %}");
+        assert!(config.uses_commit_short_id()?);
+
+        config.changelog.body = String::from("{{ version }}");
+        config.git.commit_parsers = vec![CommitParser {
+            field: Some(String::from("short_id")),
+            ..Default::default()
+        }];
+        assert!(config.uses_commit_short_id()?);
 
         Ok(())
     }
