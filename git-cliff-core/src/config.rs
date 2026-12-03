@@ -631,6 +631,10 @@ impl Config {
 
     /// Returns whether the short commit ID is used by a changelog template or
     /// commit parser.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a changelog template cannot be parsed.
     pub fn uses_commit_short_id(&self) -> Result<bool> {
         if self
             .git
