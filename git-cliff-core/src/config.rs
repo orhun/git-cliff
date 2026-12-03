@@ -818,4 +818,18 @@ mod test {
 
         Ok(())
     }
+
+    #[test]
+    fn default_commit_parsers_ignore_type_case() -> Result<()> {
+        let config = EmbeddedConfig::parse()?;
+        for (message, group) in [
+            ("FEAT: add a feature", "<!-- 0 -->🚀 Features"),
+            ("Fix: fix a bug", "<!-- 1 -->🐛 Bug Fixes"),
+        ] {
+            let commit = crate::commit::Commit::new(String::from("123123"), String::from(message))
+                .process(&config.git)?;
+            assert_eq!(Some(String::from(group)), commit.group, "{message}");
+        }
+        Ok(())
+    }
 }
