@@ -584,6 +584,13 @@ mod test {
             "1.2.3",
             render("{{ 'alpha-1.2.3' | trim_prefix(pat='alpha-') }}")?
         );
+        assert_eq!("vv1.2.3", render("{{ 'vv1.2.3' | trim_prefix(pat='v') }}")?);
+        assert_eq!(
+            "release-abc",
+            render("{{ 'release-abc' | trim_prefix(pat='release-') }}")?
+        );
+        assert_eq!("", render("{{ 'v' | trim_prefix(pat='v') }}")?);
+        assert_eq!("v1.2.3", render("{{ 'v1.2.3' | trim_prefix(pat='') }}")?);
 
         let missing_pat = Template::new("test", "{{ 'v1.2.3' | trim_prefix }}".to_string(), true)?;
         assert!(
