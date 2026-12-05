@@ -1,6 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::result::Result as StdResult;
 use std::sync::LazyLock;
 
@@ -602,13 +604,127 @@ impl Repository {
                 }
             }
         }
-        if !topo_order {
+        if topo_order {
+            self.sort_tags_topologically(&mut tags)?;
+        } else {
             tags.sort_by_key(|a| a.0.time().seconds());
         }
         Ok(tags
             .into_iter()
             .map(|(a, b)| (a.id().to_string(), b))
             .collect())
+    }
+
+    /// Sorts tagged commits in topological order (ancestors before
+    /// descendants), preserving the original `tags` order among topologically
+    /// incomparable commits.
+    fn sort_tags_topologically(&self, tags: &mut [(Commit<'_>, Tag)]) -> Result<()> {
+        if tags.len() <= 1 {
+            return Ok(());
+        }
+
+        // Assign each unique tagged commit a node index based on its first
+        // appearance in `tags` (from `tag_names`), which serves as a
+        // deterministic tie-breaker for topologically incomparable branches.
+        let mut oid_to_node: HashMap<Oid, usize> = HashMap::new();
+        let mut node_oids: Vec<Oid> = Vec::new();
+        for (commit, _) in tags.iter() {
+            let oid = commit.id();
+            oid_to_node.entry(oid).or_insert_with(|| {
+                let id = node_oids.len();
+                node_oids.push(oid);
+                id
+            });
+        }
+        if node_oids.len() <= 1 {
+            return Ok(());
+        }
+
+        // Walk all ancestors of every tagged commit with parents before
+        // children so we can build the direct-ancestor DAG among tagged commits
+        // in a single pass.
+        let mut revwalk = self.inner.revwalk()?;
+        revwalk.set_sorting(Sort::TOPOLOGICAL | Sort::REVERSE)?;
+        for &oid in &node_oids {
+            revwalk.push(oid)?;
+        }
+
+        let node_count = node_oids.len();
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); node_count];
+        let mut in_degree: Vec<usize> = vec![0; node_count];
+        let mut nearest_tagged: HashMap<Oid, Rc<[usize]>> = HashMap::new();
+        let empty: Rc<[usize]> = Rc::from([]);
+
+        for oid in revwalk.filter_map(StdResult::ok) {
+            let Ok(commit) = self.inner.find_commit(oid) else {
+                continue;
+            };
+            let parent_count = commit.parent_count();
+
+            if let Some(&node) = oid_to_node.get(&oid) {
+                let mut ancestors: Vec<usize> = Vec::new();
+                for parent_id in commit.parent_ids() {
+                    if let Some(parent_tags) = nearest_tagged.get(&parent_id) {
+                        ancestors.extend_from_slice(parent_tags);
+                    }
+                }
+                ancestors.sort_unstable();
+                ancestors.dedup();
+                for ancestor in ancestors {
+                    dependents[ancestor].push(node);
+                    in_degree[node] += 1;
+                }
+                nearest_tagged.insert(oid, Rc::from([node]));
+            } else if parent_count == 0 {
+                nearest_tagged.insert(oid, Rc::clone(&empty));
+            } else if parent_count == 1 {
+                let inherited = commit
+                    .parent_ids()
+                    .next()
+                    .and_then(|parent_id| nearest_tagged.get(&parent_id))
+                    .map_or_else(|| Rc::clone(&empty), Rc::clone);
+                nearest_tagged.insert(oid, inherited);
+            } else {
+                let mut merged: Vec<usize> = Vec::new();
+                for parent_id in commit.parent_ids() {
+                    if let Some(parent_tags) = nearest_tagged.get(&parent_id) {
+                        merged.extend_from_slice(parent_tags);
+                    }
+                }
+                merged.sort_unstable();
+                merged.dedup();
+                let inherited = if merged.is_empty() {
+                    Rc::clone(&empty)
+                } else {
+                    Rc::from(merged)
+                };
+                nearest_tagged.insert(oid, inherited);
+            }
+        }
+
+        // Kahn's algorithm with a min-heap on original node index guarantees
+        // every ancestor precedes all descendants while keeping incomparable
+        // tags in their original `tag_names` order.
+        let mut ready: BinaryHeap<Reverse<usize>> = in_degree
+            .iter()
+            .enumerate()
+            .filter_map(|(node, &deg)| (deg == 0).then_some(Reverse(node)))
+            .collect();
+        let mut topo_rank: HashMap<Oid, usize> = HashMap::with_capacity(node_count);
+        let mut next_rank = 0;
+        while let Some(Reverse(node)) = ready.pop() {
+            topo_rank.insert(node_oids[node], next_rank);
+            next_rank += 1;
+            for &dep in &dependents[node] {
+                in_degree[dep] -= 1;
+                if in_degree[dep] == 0 {
+                    ready.push(Reverse(dep));
+                }
+            }
+        }
+
+        tags.sort_by_key(|(commit, _)| topo_rank.get(&commit.id()).copied().unwrap_or(usize::MAX));
+        Ok(())
     }
 
     /// Maps each commit id to the id of the tag that "owns" it.
@@ -1462,5 +1578,344 @@ mod test {
             );
             assert!(!retain, "empty commit, include: **");
         }
+    }
+
+    fn run_git(dir: &Path, args: &[&str], envs: &[(&str, &str)]) {
+        let mut cmd = Command::new("git");
+        cmd.args(args).current_dir(dir);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let output = cmd.output().expect("failed to execute git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn topo_order_tags_linear_history() -> Result<()> {
+        let (repo, temp_dir) = create_temp_repo();
+        let path = temp_dir.path();
+        let date = [
+            ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+            ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+        ];
+
+        run_git(
+            path,
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "feat: first",
+            ],
+            &date,
+        );
+        run_git(path, &["tag", "v0.1.0"], &[]);
+
+        run_git(
+            path,
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "fix: second",
+            ],
+            &date,
+        );
+        run_git(path, &["tag", "v0.9.0"], &[]);
+
+        run_git(
+            path,
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "docs: third",
+            ],
+            &date,
+        );
+        run_git(path, &["tag", "v0.10.0"], &[]);
+
+        let tags = repo.tags(&None, true, false)?;
+        let names: Vec<&str> = tags.values().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["v0.1.0", "v0.9.0", "v0.10.0"]);
+        Ok(())
+    }
+
+    #[test]
+    fn topo_order_tags_ignores_names_and_skewed_timestamps() -> Result<()> {
+        let (repo, temp_dir) = create_temp_repo();
+        let path = temp_dir.path();
+
+        run_git(
+            path,
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "feat: first",
+            ],
+            &[
+                ("GIT_AUTHOR_DATE", "1700003000 +0000"),
+                ("GIT_COMMITTER_DATE", "1700003000 +0000"),
+            ],
+        );
+        run_git(path, &["tag", "z-first"], &[]);
+
+        run_git(
+            path,
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "feat: second",
+            ],
+            &[
+                ("GIT_AUTHOR_DATE", "1700002000 +0000"),
+                ("GIT_COMMITTER_DATE", "1700002000 +0000"),
+            ],
+        );
+        run_git(path, &["tag", "m-second"], &[]);
+
+        run_git(
+            path,
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "feat: third",
+            ],
+            &[
+                ("GIT_AUTHOR_DATE", "1700001000 +0000"),
+                ("GIT_COMMITTER_DATE", "1700001000 +0000"),
+            ],
+        );
+        run_git(path, &["tag", "a-third"], &[]);
+
+        let topo_tags = repo.tags(&None, true, false)?;
+        let topo_names: Vec<&str> = topo_tags.values().map(|t| t.name.as_str()).collect();
+        assert_eq!(topo_names, vec!["z-first", "m-second", "a-third"]);
+
+        let date_tags = repo.tags(&None, false, false)?;
+        let date_names: Vec<&str> = date_tags.values().map(|t| t.name.as_str()).collect();
+        assert_eq!(date_names, vec!["a-third", "m-second", "z-first"]);
+        Ok(())
+    }
+
+    #[test]
+    fn topo_order_tags_diverged_branches_preserves_sibling_order() -> Result<()> {
+        let (repo, temp_dir) = create_temp_repo();
+        let path = temp_dir.path();
+
+        run_git(
+            path,
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "feat: add feature 1",
+            ],
+            &[
+                ("GIT_AUTHOR_DATE", "1700000001 +0000"),
+                ("GIT_COMMITTER_DATE", "1700000001 +0000"),
+            ],
+        );
+        run_git(path, &["tag", "v0.1.0"], &[]);
+
+        run_git(
+            path,
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "feat: add feature 2",
+            ],
+            &[
+                ("GIT_AUTHOR_DATE", "1700000002 +0000"),
+                ("GIT_COMMITTER_DATE", "1700000002 +0000"),
+            ],
+        );
+        run_git(path, &["tag", "v0.2.0"], &[]);
+
+        run_git(path, &["checkout", "v0.1.0"], &[]);
+        run_git(
+            path,
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "fix: fix feature 1",
+            ],
+            &[
+                ("GIT_AUTHOR_DATE", "1700000003 +0000"),
+                ("GIT_COMMITTER_DATE", "1700000003 +0000"),
+            ],
+        );
+        run_git(path, &["tag", "v0.1.1"], &[]);
+
+        let topo_tags = repo.tags(&None, true, false)?;
+        let topo_names: Vec<&str> = topo_tags.values().map(|t| t.name.as_str()).collect();
+        assert_eq!(topo_names, vec!["v0.1.0", "v0.1.1", "v0.2.0"]);
+
+        let date_tags = repo.tags(&None, false, false)?;
+        let date_names: Vec<&str> = date_tags.values().map(|t| t.name.as_str()).collect();
+        assert_eq!(date_names, vec!["v0.1.0", "v0.2.0", "v0.1.1"]);
+        Ok(())
+    }
+
+    #[test]
+    fn topo_order_tags_merge_diamond_and_untagged_commits() -> Result<()> {
+        let (repo, temp_dir) = create_temp_repo();
+        let path = temp_dir.path();
+        let date = [
+            ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+            ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+        ];
+
+        run_git(
+            path,
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "feat: base",
+            ],
+            &date,
+        );
+        run_git(path, &["tag", "v0.1.0"], &[]);
+
+        run_git(path, &["checkout", "-b", "side"], &[]);
+        run_git(
+            path,
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "feat: side",
+            ],
+            &date,
+        );
+        run_git(path, &["tag", "v0.2.0"], &[]);
+
+        run_git(path, &["checkout", "-"], &[]);
+        run_git(
+            path,
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "chore: untagged",
+            ],
+            &date,
+        );
+        run_git(
+            path,
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "feat: main 0.9",
+            ],
+            &date,
+        );
+        run_git(path, &["tag", "v0.9.0"], &[]);
+
+        run_git(
+            path,
+            &[
+                "merge",
+                "--no-ff",
+                "--no-gpg-sign",
+                "side",
+                "-m",
+                "Merge side",
+            ],
+            &date,
+        );
+        run_git(
+            path,
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "feat: 0.10",
+            ],
+            &date,
+        );
+        run_git(path, &["tag", "v0.10.0"], &[]);
+
+        let tags = repo.tags(&None, true, false)?;
+        let names: Vec<&str> = tags.values().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["v0.1.0", "v0.2.0", "v0.9.0", "v0.10.0"]);
+        Ok(())
+    }
+
+    #[test]
+    fn topo_order_tags_annotated_and_orphan_branches() -> Result<()> {
+        let (repo, temp_dir) = create_temp_repo();
+        let path = temp_dir.path();
+        let date = [
+            ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+            ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+        ];
+
+        run_git(
+            path,
+            &["commit", "--allow-empty", "--no-gpg-sign", "-m", "feat: a1"],
+            &date,
+        );
+        run_git(
+            path,
+            &["tag", "-a", "v0.9.0", "--no-sign", "-m", "release 0.9.0"],
+            &date,
+        );
+
+        run_git(
+            path,
+            &["commit", "--allow-empty", "--no-gpg-sign", "-m", "feat: a2"],
+            &date,
+        );
+        run_git(
+            path,
+            &["tag", "-a", "v0.10.0", "--no-sign", "-m", "release 0.10.0"],
+            &date,
+        );
+
+        run_git(path, &["checkout", "--orphan", "other-root"], &[]);
+        run_git(
+            path,
+            &["commit", "--allow-empty", "--no-gpg-sign", "-m", "feat: b1"],
+            &date,
+        );
+        run_git(path, &["tag", "b-2"], &[]);
+
+        run_git(
+            path,
+            &["commit", "--allow-empty", "--no-gpg-sign", "-m", "feat: b2"],
+            &date,
+        );
+        run_git(path, &["tag", "b-1"], &[]);
+
+        let tags = repo.tags(&None, true, false)?;
+        let names: Vec<&str> = tags.values().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["b-2", "b-1", "v0.9.0", "v0.10.0"]);
+        Ok(())
     }
 }

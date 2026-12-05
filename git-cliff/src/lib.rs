@@ -1049,4 +1049,107 @@ mod tests {
         assert_eq!(None, workdir_include_pattern(root.path(), root.path())?);
         Ok(())
     }
+
+    #[test]
+    fn topo_order_latest_and_unreleased_use_topological_tag_order() -> Result<()> {
+        use clap::Parser;
+        use git2::{Oid, Repository as Git2Repository, Signature, Time};
+
+        let temp_dir = TempDir::with_prefix("git-cliff-")?;
+        let path = temp_dir.path();
+        let git_repo = Git2Repository::init(path)?;
+        let tree_id = git_repo.index()?.write_tree()?;
+        let tree = git_repo.find_tree(tree_id)?;
+        let time = Time::new(1_700_000_000, 0);
+        let signature = Signature::new("test", "test@example.invalid", &time)?;
+
+        let commit = |parent: Option<Oid>, message: &str| -> Result<Oid> {
+            let parents: Vec<_> = parent
+                .map(|id| git_repo.find_commit(id))
+                .transpose()?
+                .into_iter()
+                .collect();
+            let parent_refs: Vec<_> = parents.iter().collect();
+            Ok(git_repo.commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                message,
+                &tree,
+                &parent_refs,
+            )?)
+        };
+        let tag = |oid: Oid, name: &str| -> Result<()> {
+            let target = git_repo.find_object(oid, None)?;
+            git_repo.tag_lightweight(name, &target, false)?;
+            Ok(())
+        };
+
+        let first = commit(None, "feat: new")?;
+        tag(first, "v0.1.0")?;
+
+        let second = commit(Some(first), "fix: whatever")?;
+        let v0_9_0 = second.to_string();
+        tag(second, "v0.9.0")?;
+
+        let third = commit(Some(second), "doc: stuff")?;
+        let v0_10_0 = third.to_string();
+        tag(third, "v0.10.0")?;
+
+        let config_path = path.join("cliff.toml");
+        fs::write(&config_path, EmbeddedConfig::get_config()?)?;
+
+        let repo = Repository::init(path.to_path_buf())?;
+        let config = EmbeddedConfig::parse()?;
+
+        let latest_args = Opt::parse_from([
+            "git-cliff",
+            "--topo-order",
+            "--latest",
+            "--offline",
+            "--config",
+            config_path.to_str().expect("valid utf-8 config path"),
+            "--repository",
+            path.to_str().expect("valid utf-8 repo path"),
+        ]);
+        assert_eq!(
+            determine_commit_range(&latest_args, &config, &repo)?,
+            Some(format!("{v0_9_0}..{v0_10_0}")),
+        );
+
+        let unreleased_args = Opt::parse_from([
+            "git-cliff",
+            "--topo-order",
+            "--unreleased",
+            "--offline",
+            "--config",
+            config_path.to_str().expect("valid utf-8 config path"),
+            "--repository",
+            path.to_str().expect("valid utf-8 repo path"),
+        ]);
+        assert_eq!(
+            determine_commit_range(&unreleased_args, &config, &repo)?,
+            Some(format!("{v0_10_0}..HEAD")),
+        );
+
+        let latest_changelog = run_with_changelog_modifier(latest_args, |_| Ok(()))?;
+        assert_eq!(latest_changelog.releases.len(), 1);
+        assert_eq!(
+            latest_changelog.releases[0].version.as_deref(),
+            Some("v0.10.0")
+        );
+        assert_eq!(latest_changelog.releases[0].commits.len(), 1);
+
+        let unreleased_changelog = run_with_changelog_modifier(unreleased_args, |_| Ok(()))?;
+        assert!(
+            unreleased_changelog
+                .releases
+                .iter()
+                .all(|release| release.version.is_none() && release.commits.is_empty()),
+            "HEAD is tagged v0.10.0 so --unreleased must contain no tagged releases or commits: \
+             {:?}",
+            unreleased_changelog.releases
+        );
+        Ok(())
+    }
 }
