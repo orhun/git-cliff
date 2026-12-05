@@ -556,23 +556,57 @@ impl Config {
 
     /// Parses the config file and returns the values.
     pub fn load(path: &Path) -> Result<Config> {
+        Self::load_with_style(path, None)
+    }
+
+    /// Loads the config file and applies the chosen changelog style, if any.
+    pub fn load_with_style(path: &Path, style: Option<&str>) -> Result<Config> {
         if MANIFEST_INFO
             .iter()
             .any(|v| path.file_name() == v.path.file_name()) &&
             let Some(contents) = Self::read_from_manifest()?
         {
-            return contents.parse();
+            return Self::parse_with_style(&contents, style);
         }
 
-        // Adding sources one after another overwrites the previous values.
-        // Thus adding the default config initializes the config with default values.
-        let default_config_str = EmbeddedConfig::get_config()?;
-        Ok(config::Config::builder()
-            .add_source(config::File::from_str(
-                &default_config_str,
-                config::FileFormat::Toml,
-            ))
-            .add_source(config::File::from(path))
+        Self::from_source(config::File::from(path), style)
+    }
+
+    /// Parses TOML and applies the chosen changelog style, if any.
+    pub fn parse_with_style(contents: &str, style: Option<&str>) -> Result<Config> {
+        Self::from_source(
+            config::File::from_str(contents, config::FileFormat::Toml),
+            style,
+        )
+    }
+
+    fn from_source(
+        source: impl config::Source + Send + Sync + 'static,
+        style: Option<&str>,
+    ) -> Result<Config> {
+        let defaults = EmbeddedConfig::get_config()?;
+        let mut builder = config::Config::builder()
+            .add_source(config::File::from_str(&defaults, config::FileFormat::Toml))
+            .add_source(source);
+        if let Some(name) = style {
+            let base = builder.build()?;
+            let fields = base
+                .get_table("changelog")?
+                .remove(name)
+                .and_then(|value| value.into_table().ok())
+                .ok_or_else(|| {
+                    error::Error::ArgumentError(format!("unknown changelog style `{name}`"))
+                })?;
+            let selected = config::Config::builder()
+                .set_override("changelog", fields)?
+                .build()?;
+            builder = config::Config::builder()
+                .add_source(base)
+                .add_source(selected);
+        }
+
+        // Environment overrides still take precedence over the selected style.
+        Ok(builder
             .add_source(config::Environment::with_prefix("GIT_CLIFF").separator("__"))
             .build()?
             .try_deserialize()?)
@@ -677,20 +711,7 @@ impl FromStr for Config {
 
     /// Parses the config file from string and returns the values.
     fn from_str(contents: &str) -> Result<Self> {
-        // Adding sources one after another overwrites the previous values.
-        // Thus adding the default config initializes the config with default
-        // values.
-        let default_config_str = EmbeddedConfig::get_config()?;
-
-        Ok(config::Config::builder()
-            .add_source(config::File::from_str(
-                &default_config_str,
-                config::FileFormat::Toml,
-            ))
-            .add_source(config::File::from_str(contents, config::FileFormat::Toml))
-            .add_source(config::Environment::with_prefix("GIT_CLIFF").separator("__"))
-            .build()?
-            .try_deserialize()?)
+        Self::parse_with_style(contents, None)
     }
 }
 

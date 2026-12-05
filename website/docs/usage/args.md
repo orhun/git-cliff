@@ -34,6 +34,7 @@ git-cliff [FLAGS] [OPTIONS] [--] [RANGE]
     --bump                         Bumps the version for unreleased changes [default: auto] [possible values: auto, major, minor, patch]
 -c, --config <PATH>                Sets the configuration file [env: GIT_CLIFF_CONFIG=]
     --config-url <URL>             Sets the URL for the configuration file [env: GIT_CLIFF_CONFIG_URL=]
+    --style <NAME>                 Selects a named changelog style from the configuration
 -w, --workdir <PATH>               Sets the working directory [env: GIT_CLIFF_WORKDIR=]
 -r, --repository <PATH>...         Sets the git repository [env: GIT_CLIFF_REPOSITORY=]
     --include-path <PATTERN>       Sets the path to include related commits [env: GIT_CLIFF_INCLUDE_PATH=]
