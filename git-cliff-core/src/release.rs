@@ -648,6 +648,50 @@ mod test {
     }
 
     #[test]
+    fn bump_with_space_in_scope() -> Result<()> {
+        fn build_release<'a>(version: &str, commits: &'a [&str]) -> Release<'a> {
+            Release {
+                version: None,
+                commits: commits
+                    .iter()
+                    .map(|v| Commit::from((*v).to_string()))
+                    .collect(),
+                previous: Some(Box::new(Release {
+                    version: Some(String::from(version)),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }
+        }
+
+        // A scope containing a space must not stop the bump from seeing the
+        // commit type or the breaking `!` marker.
+        // (https://github.com/orhun/git-cliff/issues/1008)
+
+        // Breaking change with a space in the scope bumps the major version.
+        let release = build_release("1.0.0", &["feat(my scope)!: breaking change"]);
+        let result = release.calculate_next_version_with_config(&Bump::default())?;
+        assert_eq!("2.0.0", result.version);
+        assert_eq!(Some(BumpType::Major), result.bump_type);
+
+        // A plain feature with a space in the scope bumps the minor version.
+        let release = build_release("1.0.0", &["feat(my scope): add a thing"]);
+        let result = release.calculate_next_version_with_config(&Bump::default())?;
+        assert_eq!("1.1.0", result.version);
+        assert_eq!(Some(BumpType::Minor), result.bump_type);
+
+        // The same holds for the `BREAKING CHANGE:` footer form.
+        let release = build_release("1.0.0", &[
+            "feat(my scope): add a thing\n\nBREAKING CHANGE: drops the old API"
+        ]);
+        let result = release.calculate_next_version_with_config(&Bump::default())?;
+        assert_eq!("2.0.0", result.version);
+        assert_eq!(Some(BumpType::Major), result.bump_type);
+
+        Ok(())
+    }
+
+    #[test]
     fn bump_version_type() -> Result<()> {
         fn build_release<'a>(version: &str, commits: &'a [&str]) -> Release<'a> {
             Release {
