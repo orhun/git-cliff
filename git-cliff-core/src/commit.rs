@@ -115,6 +115,13 @@ impl Range {
 pub struct Commit<'a> {
     /// Commit ID.
     pub id: String,
+    /// Shortest unique abbreviation of the commit ID, as `git log
+    /// --abbrev-commit` shows it.
+    ///
+    /// Only set when a template uses it, since finding a unique length needs
+    /// object database lookups.
+    #[serde(default)]
+    pub short_id: String,
     /// Commit message including title, description and summary.
     pub message: String,
     /// Conventional commit.
@@ -217,6 +224,24 @@ impl Commit<'_> {
             message,
             ..Default::default()
         }
+    }
+
+    /// Sets [`Commit::short_id`] to the shortest unique abbreviation of the
+    /// given commit's ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the object database cannot be searched for the
+    /// abbreviation.
+    #[cfg(feature = "repo")]
+    pub fn set_short_id(&mut self, commit: &GitCommit<'_>) -> Result<()> {
+        self.short_id = commit
+            .as_object()
+            .short_id()?
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        Ok(())
     }
 
     /// Get raw message for converting into conventional commit.
@@ -556,8 +581,9 @@ impl Serialize for Commit<'_> {
             }
         }
 
-        let mut commit = serializer.serialize_struct("Commit", 21)?;
+        let mut commit = serializer.serialize_struct("Commit", 22)?;
         commit.serialize_field("id", &self.id)?;
+        commit.serialize_field("short_id", &self.short_id)?;
         if let Some(conv) = &self.conv {
             commit.serialize_field("message", conv.description())?;
             commit.serialize_field("body", &conv.body())?;

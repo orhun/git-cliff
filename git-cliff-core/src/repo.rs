@@ -853,6 +853,21 @@ mod test {
     }
 
     #[test]
+    fn short_id_matches_git_rev_parse_short() -> Result<()> {
+        let repository = get_repository()?;
+        let commits = repository.commits(None, None, None, false)?;
+        let git_commit = commits.first().expect("no commits found");
+        let mut commit = AppCommit::from(git_commit);
+        commit.set_short_id(git_commit)?;
+        let expected = Command::new("git")
+            .args(["rev-parse", "--short", &commit.id])
+            .output()?
+            .stdout;
+        assert_eq!(str::from_utf8(&expected)?.trim_ascii_end(), commit.short_id);
+        Ok(())
+    }
+
+    #[test]
     fn commit_search() -> Result<()> {
         let repository = get_repository()?;
         assert!(
