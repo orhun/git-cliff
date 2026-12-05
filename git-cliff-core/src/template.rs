@@ -249,9 +249,10 @@ impl Template {
                 }
             }
             ast::Node::VariableBlock(_, expr) => {
-                if let ast::ExprVal::Ident(v) = &expr.val {
-                    names.insert(v.clone());
-                }
+                Self::find_expr_identifiers(expr, names);
+            }
+            ast::Node::Set(_, set) => {
+                Self::find_expr_identifiers(&set.value, names);
             }
             ast::Node::MacroDefinition(_, def, _) => {
                 for node in &def.body {
@@ -264,9 +265,7 @@ impl Template {
                 }
             }
             ast::Node::Forloop(_, forloop, _) => {
-                if let ast::ExprVal::Ident(v) = &forloop.container.val {
-                    names.insert(v.clone());
-                }
+                Self::find_expr_identifiers(&forloop.container, names);
                 for node in &forloop.body {
                     Self::find_identifiers(node, names);
                 }
@@ -281,9 +280,7 @@ impl Template {
             }
             ast::Node::If(cond, _) => {
                 for (_, expr, nodes) in &cond.conditions {
-                    if let ast::ExprVal::Ident(v) = &expr.val {
-                        names.insert(v.clone());
-                    }
+                    Self::find_expr_identifiers(expr, names);
                     for node in nodes {
                         Self::find_identifiers(node, names);
                     }
@@ -295,6 +292,53 @@ impl Template {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn find_expr_identifiers(expr: &ast::Expr, names: &mut HashSet<String>) {
+        Self::find_expr_val_identifiers(&expr.val, names);
+        for arg in expr.filters.iter().flat_map(|filter| filter.args.values()) {
+            Self::find_expr_identifiers(arg, names);
+        }
+    }
+
+    fn find_expr_val_identifiers(val: &ast::ExprVal, names: &mut HashSet<String>) {
+        match val {
+            ast::ExprVal::Ident(v) => {
+                names.insert(v.clone());
+            }
+            ast::ExprVal::Math(ast::MathExpr { lhs, rhs, .. }) |
+            ast::ExprVal::Logic(ast::LogicExpr { lhs, rhs, .. }) |
+            ast::ExprVal::In(ast::In { lhs, rhs, .. }) => {
+                Self::find_expr_identifiers(lhs, names);
+                Self::find_expr_identifiers(rhs, names);
+            }
+            ast::ExprVal::Test(test) => {
+                names.insert(test.ident.clone());
+                for arg in &test.args {
+                    Self::find_expr_identifiers(arg, names);
+                }
+            }
+            ast::ExprVal::MacroCall(ast::MacroCall { args, .. }) |
+            ast::ExprVal::FunctionCall(ast::FunctionCall { args, .. }) => {
+                for arg in args.values() {
+                    Self::find_expr_identifiers(arg, names);
+                }
+            }
+            ast::ExprVal::Array(items) => {
+                for item in items {
+                    Self::find_expr_identifiers(item, names);
+                }
+            }
+            ast::ExprVal::StringConcat(concat) => {
+                for value in &concat.values {
+                    Self::find_expr_val_identifiers(value, names);
+                }
+            }
+            ast::ExprVal::String(_) |
+            ast::ExprVal::Int(_) |
+            ast::ExprVal::Float(_) |
+            ast::ExprVal::Bool(_) => {}
         }
     }
 
@@ -513,6 +557,37 @@ mod test {
             ],)?
         );
         assert_eq!(vec![String::from("version"),], template.variables);
+        Ok(())
+    }
+
+    #[test]
+    fn template_variables_inside_expressions() -> Result<()> {
+        let template = r#"
+		{% for commit in commits %}
+		{% set author = commit.remote.username | default(value=commit.author.name) %}
+		{% if commit.statistics.files_changed > 1 and not commit.breaking %}
+		- {{ "@" ~ author }} {{ commit.message | replace(from="x", to=commit.scope) }}
+		{% elif commit.links is defined %}
+		- {{ commit.id in commit.links }}
+		{% endif %}
+		{% endfor %}"#;
+        let mut template = Template::new("test", template.to_string(), false)?;
+        template.variables.sort();
+        assert_eq!(
+            vec![
+                String::from("author"),
+                String::from("commit.author.name"),
+                String::from("commit.breaking"),
+                String::from("commit.id"),
+                String::from("commit.links"),
+                String::from("commit.message"),
+                String::from("commit.remote.username"),
+                String::from("commit.scope"),
+                String::from("commit.statistics.files_changed"),
+                String::from("commits"),
+            ],
+            template.variables
+        );
         Ok(())
     }
 
