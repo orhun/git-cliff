@@ -168,6 +168,11 @@ impl Repository {
         Ok(())
     }
 
+    /// Checks whether HEAD points to a branch that has no commit yet.
+    fn is_head_unborn(&self) -> bool {
+        matches!(self.inner.head(), Err(e) if e.code() == git2::ErrorCode::UnbornBranch)
+    }
+
     /// Parses and returns the commits.
     ///
     /// Sorts the commits by their time.
@@ -178,6 +183,9 @@ impl Repository {
         exclude_path: Option<Vec<Pattern>>,
         topo_order_commits: bool,
     ) -> Result<Vec<Commit<'_>>> {
+        if range.is_none() && self.is_head_unborn() {
+            return Ok(Vec::new());
+        }
         let mut revwalk = self.inner.revwalk()?;
         if topo_order_commits {
             revwalk.set_sorting(Sort::TOPOLOGICAL)?;
@@ -561,9 +569,16 @@ impl Repository {
         topo_order: bool,
         use_branch_tags: bool,
     ) -> Result<IndexMap<String, Tag>> {
+        if use_branch_tags && self.is_head_unborn() {
+            return Ok(IndexMap::new());
+        }
         let mut tags: Vec<(Commit, Tag)> = Vec::new();
         let tag_names = self.inner.tag_names(None)?;
-        let head_commit = self.inner.head()?.peel_to_commit()?;
+        let head_commit = if use_branch_tags {
+            Some(self.inner.head()?.peel_to_commit()?)
+        } else {
+            None
+        };
         for name in tag_names
             .iter()
             .flatten()
@@ -573,7 +588,9 @@ impl Repository {
         {
             let obj = self.inner.revparse_single(&name)?;
             if let Ok(commit) = obj.clone().into_commit() {
-                if use_branch_tags && !self.should_include_tag(&head_commit, &commit)? {
+                if let Some(head_commit) = &head_commit &&
+                    !self.should_include_tag(head_commit, &commit)?
+                {
                     continue;
                 }
 
@@ -588,7 +605,9 @@ impl Repository {
                     .ok()
                     .and_then(|o| o.into_commit().ok())
                 {
-                    if use_branch_tags && !self.should_include_tag(&head_commit, &commit)? {
+                    if let Some(head_commit) = &head_commit &&
+                        !self.should_include_tag(head_commit, &commit)?
+                    {
                         continue;
                     }
                     tags.push((commit, Tag {
@@ -1462,5 +1481,25 @@ mod test {
             );
             assert!(!retain, "empty commit, include: **");
         }
+    }
+
+    #[test]
+    fn repository_without_commits_has_no_commits_and_tags() {
+        let (repo, _temp_dir) = create_temp_repo();
+
+        let commits = repo
+            .commits(None, None, None, false)
+            .expect("an unborn HEAD should yield no commits");
+        assert!(commits.is_empty());
+
+        let tags = repo
+            .tags(&None, false, false)
+            .expect("an unborn HEAD should yield no tags");
+        assert!(tags.is_empty());
+
+        let branch_tags = repo
+            .tags(&None, true, false)
+            .expect("an unborn HEAD should yield no branch tags");
+        assert!(branch_tags.is_empty());
     }
 }
