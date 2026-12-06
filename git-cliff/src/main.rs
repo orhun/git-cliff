@@ -13,7 +13,19 @@ use git_cliff_core::error::Result;
 #[cfg(feature = "profiler")]
 mod profiler;
 
-fn main() -> Result<()> {
+fn main() {
+    if let Err(e) = run() {
+        // Print the error message rather than its `Debug` form.
+        if tracing::dispatcher::has_been_set() {
+            tracing::error!("{e}");
+        } else {
+            eprintln!("Error: {e}");
+        }
+        process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
     // Parse the command line arguments
     let args = Opt::parse();
     if args.verbose == 1 {
