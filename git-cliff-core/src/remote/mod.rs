@@ -58,6 +58,14 @@ pub trait RemoteCommit: DynClone {
     fn id(&self) -> String;
     /// Commit author.
     fn username(&self) -> Option<String>;
+    /// Fallback author identifier (such as raw commit display name) when
+    /// [`username`](Self::username) was resolved to a remote account handle.
+    ///
+    /// Defaults to `None` when the backend does not distinguish between a
+    /// resolved account handle and a fallback display name.
+    fn fallback_username(&self) -> Option<String> {
+        None
+    }
     /// Timestamp.
     fn timestamp(&self) -> Option<i64>;
     /// Convert date in RFC3339 format to unix timestamp
@@ -69,6 +77,43 @@ pub trait RemoteCommit: DynClone {
 }
 
 dyn_clone::clone_trait_object!(RemoteCommit);
+
+/// Compares two strings case-insensitively without allocating for ASCII inputs.
+pub(crate) fn eq_ignore_case(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
+}
+
+/// Checks whether a historical commit belongs to the same contributor across
+/// resolved handles and fallback display names, without conflating two
+/// distinct resolved accounts that share a display name.
+pub(crate) fn matches_previous_contributor(
+    curr_username: Option<&str>,
+    curr_fallbacks: &[String],
+    hist: &dyn RemoteCommit,
+) -> bool {
+    let hist_username = hist.username();
+    if hist_username.as_deref() == curr_username {
+        return true;
+    }
+    match (
+        curr_username,
+        !curr_fallbacks.is_empty(),
+        hist_username.as_deref(),
+        hist.fallback_username(),
+    ) {
+        (Some(_), true, Some(hist_name), None) => curr_fallbacks
+            .iter()
+            .any(|fallback| eq_ignore_case(fallback.trim(), hist_name.trim())),
+        (Some(curr_name), false, Some(_), Some(hist_name)) => {
+            eq_ignore_case(curr_name.trim(), hist_name.trim())
+        }
+        _ => false,
+    }
+}
 
 /// Trait for handling remote pull requests.
 pub trait RemotePullRequest: DynClone {
@@ -212,7 +257,7 @@ macro_rules! update_release_metadata {
                 mut commits: Vec<Box<dyn RemoteCommit>>,
                 pull_requests: Vec<Box<dyn RemotePullRequest>>,
             ) -> Result<()> {
-                let mut contributors: Vec<RemoteContributor> = Vec::new();
+                let mut contributors: Vec<(RemoteContributor, Vec<String>)> = Vec::new();
                 let mut release_commit_timestamp: Option<i64> = None;
                 // retain the commits that are not a part of this release for later
                 // on checking the first contributors.
@@ -224,35 +269,44 @@ macro_rules! update_release_metadata {
                             pr.merge_commit() == Some(v.id().clone()) ||
                                 pr.merge_commit() == sha_short
                         });
+                        let fallback_username = v.fallback_username();
                         commit.$remote.username = v.username();
                         commit.$remote.pr_author = pull_request.and_then(|v| v.author());
                         commit.$remote.pr_number = pull_request.map(|v| v.number());
                         commit.$remote.pr_title = pull_request.and_then(|v| v.title().clone());
                         commit.$remote.pr_labels =
                             pull_request.map(|v| v.labels().clone()).unwrap_or_default();
-                        if let Some(existing) = contributors
+                        if let Some((existing, fallbacks)) = contributors
                             .iter_mut()
-                            .find(|v| commit.$remote.username == v.username)
+                            .find(|(v, _)| commit.$remote.username == v.username)
                         {
-                            if let Some(pr_num) = commit.$remote.pr_number {
-                                if !existing.pr_numbers.contains(&pr_num) {
-                                    existing.pr_numbers.push(pr_num);
-                                }
+                            if let Some(pr_num) = commit.$remote.pr_number &&
+                                !existing.pr_numbers.contains(&pr_num)
+                            {
+                                existing.pr_numbers.push(pr_num);
+                            }
+                            if let Some(fallback) = fallback_username &&
+                                !fallbacks.contains(&fallback)
+                            {
+                                fallbacks.push(fallback);
                             }
                         } else {
-                            contributors.push(RemoteContributor {
-                                username: commit.$remote.username.clone(),
-                                // Left empty: contributors are deduplicated by
-                                // username, so one entry can cover pull requests
-                                // opened by different people. `pr_author` is only
-                                // unambiguous per commit.
-                                pr_author: None,
-                                pr_title: commit.$remote.pr_title.clone(),
-                                pr_number: commit.$remote.pr_number,
-                                pr_numbers: commit.$remote.pr_number.into_iter().collect(),
-                                pr_labels: commit.$remote.pr_labels.clone(),
-                                is_first_time: false,
-                            });
+                            contributors.push((
+                                RemoteContributor {
+                                    username: commit.$remote.username.clone(),
+                                    // Left empty: contributors are deduplicated by
+                                    // username, so one entry can cover pull requests
+                                    // opened by different people. `pr_author` is only
+                                    // unambiguous per commit.
+                                    pr_author: None,
+                                    pr_title: commit.$remote.pr_title.clone(),
+                                    pr_number: commit.$remote.pr_number,
+                                    pr_numbers: commit.$remote.pr_number.into_iter().collect(),
+                                    pr_labels: commit.$remote.pr_labels.clone(),
+                                    is_first_time: false,
+                                },
+                                fallback_username.into_iter().collect(),
+                            ));
                         }
                         commit.remote = Some(commit.$remote.clone());
                         // if remote commit is the release commit store timestamp for
@@ -268,7 +322,7 @@ macro_rules! update_release_metadata {
                 // mark contributors as first-time
                 self.$remote.contributors = contributors
                     .into_iter()
-                    .map(|mut v| {
+                    .map(|(mut v, fallbacks)| {
                         v.pr_numbers.sort_unstable();
                         v.is_first_time = !commits
                             .iter()
@@ -280,8 +334,13 @@ macro_rules! update_release_metadata {
                                     release_commit_timestamp.is_none() ||
                                     commit.timestamp() < release_commit_timestamp
                             })
-                            .map(|v| v.username())
-                            .any(|login| login == v.username);
+                            .any(|commit| {
+                                $crate::remote::matches_previous_contributor(
+                                    v.username.as_deref(),
+                                    &fallbacks,
+                                    commit.as_ref(),
+                                )
+                            });
                         v
                     })
                     .collect();
