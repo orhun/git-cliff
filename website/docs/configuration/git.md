@@ -380,6 +380,12 @@ Setting this value to `0` is equivalent to not setting a limit.
 
 This value can be also overridden with using the `--limit-tags` argument.
 
+### use_branch_tags
+
+If set to `true`, only the tags that belong to the current branch are used, i.e. tags pointing at `HEAD` or at one of its ancestors. Defaults to `false`.
+
+This can also be achieved by using the `--use-branch-tags` command line flag.
+
 ### topo_order
 
 If set to `true`, tags are processed in topological order instead of chronological.
