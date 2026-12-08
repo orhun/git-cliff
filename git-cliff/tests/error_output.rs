@@ -14,9 +14,14 @@ fn repository() -> Result<TempDir, Box<dyn std::error::Error>> {
     Ok(dir)
 }
 
-fn failing_stderr(dir: &TempDir, args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
+fn failing_stderr(
+    dir: &TempDir,
+    args: &[&str],
+    rust_log: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
     let output = Command::new(env!("CARGO_BIN_EXE_git-cliff"))
         .current_dir(dir.path())
+        .env("RUST_LOG", rust_log)
         .arg("--offline")
         .args(args)
         .output()?;
@@ -27,7 +32,7 @@ fn failing_stderr(dir: &TempDir, args: &[&str]) -> Result<String, Box<dyn std::e
 #[test]
 fn prints_error_message() -> Result<(), Box<dyn std::error::Error>> {
     let dir = repository()?;
-    let stderr = failing_stderr(&dir, &["missing..HEAD"])?;
+    let stderr = failing_stderr(&dir, &["missing..HEAD"], "info")?;
     assert!(
         stderr.contains("\"missing..HEAD\" is not a valid commit range"),
         "{stderr}"
@@ -35,8 +40,12 @@ fn prints_error_message() -> Result<(), Box<dyn std::error::Error>> {
     assert!(!stderr.contains("SetCommitRangeError("), "{stderr}");
 
     fs::write(dir.path().join("broken.toml"), "[changelog\n")?;
-    let stderr = failing_stderr(&dir, &["--config", "broken.toml"])?;
+    let stderr = failing_stderr(&dir, &["--config", "broken.toml"], "info")?;
     assert!(stderr.contains("Cannot parse config"), "{stderr}");
     assert!(!stderr.contains("ConfigError("), "{stderr}");
+
+    // Log filters must not hide the error.
+    let stderr = failing_stderr(&dir, &["missing..HEAD"], "off")?;
+    assert!(stderr.contains("is not a valid commit range"), "{stderr}");
     Ok(())
 }

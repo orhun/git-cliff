@@ -15,12 +15,9 @@ mod profiler;
 
 fn main() {
     if let Err(e) = run() {
-        // Print the error message rather than its `Debug` form.
-        if tracing::dispatcher::has_been_set() {
-            tracing::error!("{e}");
-        } else {
-            eprintln!("Error: {e}");
-        }
+        // Print the message rather than the `Debug` form, and bypass the
+        // logger so that `RUST_LOG` filters can't hide a fatal error.
+        eprintln!("Error: {e}");
         process::exit(1);
     }
 }
