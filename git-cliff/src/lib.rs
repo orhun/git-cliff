@@ -963,12 +963,14 @@ pub fn write_changelog<W: io::Write>(
         }
     }
     if args.bump.is_some() || args.bumped_version {
-        let current_version = changelog.releases.first().and_then(|release| {
-            release.version.clone().or_else(|| {
-                release
-                    .previous
-                    .as_ref()
-                    .and_then(|previous| previous.version.clone())
+        let current_version = changelog.latest_version.clone().or_else(|| {
+            changelog.releases.first().and_then(|release| {
+                release.version.clone().or_else(|| {
+                    release
+                        .previous
+                        .as_ref()
+                        .and_then(|previous| previous.version.clone())
+                })
             })
         });
         let next_version = if let Some(next_version) = changelog.bump_version()? {
@@ -978,8 +980,10 @@ pub fn write_changelog<W: io::Write>(
                 );
             }
             next_version
-        } else if let Some(last_version) =
-            changelog.releases.first().cloned().and_then(|v| v.version)
+        } else if let Some(last_version) = changelog
+            .latest_version
+            .clone()
+            .or_else(|| changelog.releases.first().cloned().and_then(|v| v.version))
         {
             tracing::warn!("There is nothing to bump");
             last_version
@@ -1024,6 +1028,7 @@ pub fn write_changelog<W: io::Write>(
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
     use pretty_assertions::assert_eq;
     use temp_dir::TempDir;
 
@@ -1047,6 +1052,45 @@ mod tests {
     fn workdir_include_pattern_is_none_for_repo_root() -> Result<()> {
         let root = TempDir::with_prefix("git-cliff-")?;
         assert_eq!(None, workdir_include_pattern(root.path(), root.path())?);
+        Ok(())
+    }
+
+    #[test]
+    fn bumped_version_reports_latest_tag_when_its_release_is_empty() -> Result<()> {
+        // Every commit of the newest release can be skipped by commit parsers.
+        // That release is then dropped from the changelog, but it is still the
+        // current version, so `--bumped-version` must not fall back to an
+        // older tag.
+        let skipped_release = |version: &str| Release {
+            version: Some(String::from(version)),
+            commits: vec![Commit::new(
+                String::from("deadbeef"),
+                String::from("build: skipped"),
+            )],
+            ..Release::default()
+        };
+        let releases = vec![
+            Release {
+                version: Some(String::from("v0.1.0")),
+                previous: Some(Box::new(Release::default())),
+                ..Release::default()
+            },
+            Release {
+                version: Some(String::from("v0.4.1")),
+                previous: Some(Box::new(skipped_release("v0.1.0"))),
+                ..Release::default()
+            },
+            Release {
+                previous: Some(Box::new(skipped_release("v0.4.1"))),
+                ..Release::default()
+            },
+        ];
+
+        let changelog = Changelog::new(releases, EmbeddedConfig::parse()?, None)?;
+        let args = Opt::parse_from(["git-cliff", "--bumped-version"]);
+        let mut output = Vec::new();
+        write_changelog(&args, changelog, &mut output)?;
+        assert_eq!(String::from_utf8_lossy(&output), "v0.4.1\n");
         Ok(())
     }
 }
