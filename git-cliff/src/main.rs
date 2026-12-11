@@ -13,7 +13,16 @@ use git_cliff_core::error::Result;
 #[cfg(feature = "profiler")]
 mod profiler;
 
-fn main() -> Result<()> {
+fn main() {
+    if let Err(e) = run() {
+        // Print the message rather than the `Debug` form, and bypass the
+        // logger so that `RUST_LOG` filters can't hide a fatal error.
+        eprintln!("Error: {e}");
+        process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
     // Parse the command line arguments
     let args = Opt::parse();
     if args.verbose == 1 {
