@@ -24,6 +24,12 @@ use crate::template::Template;
 pub struct Changelog<'a> {
     /// Releases that the changelog will contain.
     pub releases: Vec<Release<'a>>,
+    /// Newest tag version seen before empty releases were filtered out.
+    ///
+    /// Empty releases are dropped from [`Self::releases`] so they don't show
+    /// up in the changelog, but the version of the newest tag is still needed
+    /// to report the current version when there is nothing to bump.
+    pub latest_version: Option<String>,
     /// Configuration used for generating the changelog.
     pub config: Config,
     header_template: Option<Template>,
@@ -67,6 +73,7 @@ impl<'a> Changelog<'a> {
         );
         let changelog = Self {
             releases,
+            latest_version: None,
             header_template: match &config.changelog.header {
                 Some(header) => Some(Template::new("header", header.clone(), trim)?),
                 None => None,
@@ -197,6 +204,17 @@ impl<'a> Changelog<'a> {
         crate::set_progress_message!("Processing releases for the changelog");
         tracing::debug!("Processing {} release(s)", self.releases.len());
         let skip_regex = self.config.git.skip_tags.as_ref();
+        // Releases are ordered oldest to newest here, so the newest tag is the
+        // last versioned release that isn't skipped. Remember it before empty
+        // releases are filtered out: a tag whose commits were all skipped by
+        // commit parsers disappears below, but it is still the current version.
+        self.latest_version = self
+            .releases
+            .iter()
+            .rev()
+            .filter_map(|release| release.version.as_ref())
+            .find(|version| !skip_regex.is_some_and(|r| r.is_match(version)))
+            .cloned();
         let mut skipped_tags = Vec::new();
         self.releases = self
             .releases
