@@ -104,4 +104,57 @@ some text
         assert_eq!(input, format_markdown(input)?);
         Ok(())
     }
+
+    #[test]
+    fn keeps_gfm_tables() -> Result<()> {
+        let input = "\
+| Name | Count |
+| --- | ---: |
+| feat | 3 |
+| fix | 1 |
+";
+        // The table survives the round-trip, including the right alignment
+        // of the second column.
+        let expected = "\
+|Name|Count|
+|----|----:|
+|feat|3|
+|fix|1|
+";
+        assert_eq!(expected, format_markdown(input)?);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_strikethrough_and_task_lists() -> Result<()> {
+        let input = "\
+- ~~dropped~~ kept
+- [x] done
+- [ ] pending
+";
+        assert_eq!(input, format_markdown(input)?);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_footnotes() -> Result<()> {
+        let input = "\
+some text[^1]
+
+[^1]: the note
+";
+        assert_eq!(input, format_markdown(input)?);
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_trailing_newline_boundary() -> Result<()> {
+        // No trailing newline in, no trailing newline out.
+        assert_eq!("# Changelog", format_markdown("# Changelog")?);
+        // A trailing newline is kept.
+        assert_eq!("# Changelog\n", format_markdown("# Changelog\n")?);
+        // Empty input stays empty.
+        assert_eq!("", format_markdown("")?);
+        Ok(())
+    }
 }
