@@ -238,6 +238,19 @@ macro_rules! update_release_metadata {
                                 if !existing.pr_numbers.contains(&pr_num) {
                                     existing.pr_numbers.push(pr_num);
                                 }
+                                // The contributor may have been created from an
+                                // earlier commit that was not part of a pull
+                                // request, leaving `pr_number` empty even though
+                                // a later commit belongs to one. Fill it in so
+                                // templates can reference the pull request (e.g.
+                                // for first-time contributors).
+                                if existing.pr_number.is_none() {
+                                    existing.pr_number = Some(pr_num);
+                                    existing.pr_title =
+                                        commit.$remote.pr_title.clone();
+                                    existing.pr_labels =
+                                        commit.$remote.pr_labels.clone();
+                                }
                             }
                         } else {
                             contributors.push(RemoteContributor {
