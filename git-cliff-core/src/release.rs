@@ -1576,6 +1576,68 @@ mod test {
         Ok(())
     }
 
+    #[cfg(feature = "gitlab")]
+    #[test]
+    fn update_gitlab_metadata_contributor_pr_number() -> Result<()> {
+        use crate::remote::gitlab::{GitLabCommit, GitLabMergeRequest};
+
+        // The contributor's first commit is not part of a merge request,
+        // a later one is. The contributor entry must still carry the
+        // merge request number.
+        let mut release = Release {
+            commits: vec![
+                Commit::from(String::from(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa feat: first",
+                )),
+                Commit::from(String::from(
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb feat: second",
+                )),
+            ],
+            ..Default::default()
+        };
+        release.update_gitlab_metadata(
+            vec![
+                GitLabCommit {
+                    id: Some(String::from(
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    )),
+                    author_name: Some(String::from("new_contributor")),
+                    ..Default::default()
+                },
+                GitLabCommit {
+                    id: Some(String::from(
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    )),
+                    author_name: Some(String::from("new_contributor")),
+                    ..Default::default()
+                },
+            ]
+            .into_iter()
+            .map(|v| Box::new(v) as Box<dyn RemoteCommit>)
+            .collect(),
+            vec![Box::new(GitLabMergeRequest {
+                iid: Some(7),
+                title: Some(String::from("feat: second")),
+                merge_commit_sha: Some(String::from(
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                )),
+                labels: vec![String::from("enhancement")],
+                ..Default::default()
+            })],
+        )?;
+
+        assert_eq!(1, release.gitlab.contributors.len());
+        let contributor = &release.gitlab.contributors[0];
+        assert_eq!(Some(String::from("new_contributor")), contributor.username);
+        assert_eq!(Some(7), contributor.pr_number);
+        assert_eq!(vec![7], contributor.pr_numbers);
+        assert_eq!(Some(String::from("feat: second")), contributor.pr_title);
+        assert_eq!(vec![String::from("enhancement")], contributor.pr_labels);
+        assert!(contributor.is_first_time);
+
+        Ok(())
+    }
+
     #[cfg(feature = "gitea")]
     #[test]
     fn update_gitea_metadata() -> Result<()> {
