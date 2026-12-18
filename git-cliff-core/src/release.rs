@@ -1598,16 +1598,12 @@ mod test {
         release.update_gitlab_metadata(
             vec![
                 GitLabCommit {
-                    id: Some(String::from(
-                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    )),
+                    id: Some(String::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),
                     author_name: Some(String::from("new_contributor")),
                     ..Default::default()
                 },
                 GitLabCommit {
-                    id: Some(String::from(
-                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                    )),
+                    id: Some(String::from("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")),
                     author_name: Some(String::from("new_contributor")),
                     ..Default::default()
                 },
@@ -1618,9 +1614,7 @@ mod test {
             vec![Box::new(GitLabMergeRequest {
                 iid: Some(7),
                 title: Some(String::from("feat: second")),
-                merge_commit_sha: Some(String::from(
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                )),
+                merge_commit_sha: Some(String::from("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")),
                 labels: vec![String::from("enhancement")],
                 ..Default::default()
             })],
