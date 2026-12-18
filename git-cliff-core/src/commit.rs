@@ -351,9 +351,7 @@ impl Commit<'_> {
         filter: bool,
     ) -> Result<Self> {
         crate::set_progress_message!("Parsing the commit and setting its group and scope");
-        let lookup_context = serde_json::to_value(&self).map_err(|e| {
-            AppError::FieldError(format!("failed to convert context into value: {e}",))
-        })?;
+        let mut lookup_context: Option<Value> = None;
         // Set when a `continue` parser matches, so the commit isn't filtered out
         // at the end even though no parser returned early.
         let mut matched = false;
@@ -401,8 +399,18 @@ impl Commit<'_> {
                 let values = if field_name == "body" {
                     vec![body.clone()].into_iter().collect()
                 } else {
-                    let Some(field_value) = tera::dotted_pointer(&lookup_context, field_name)
-                    else {
+                    let context = match lookup_context.as_ref() {
+                        Some(ctx) => ctx,
+                        None => {
+                            let ctx = serde_json::to_value(&self).map_err(|e| {
+                                AppError::FieldError(format!(
+                                    "failed to convert context into value: {e}",
+                                ))
+                            })?;
+                            lookup_context.insert(ctx)
+                        }
+                    };
+                    let Some(field_value) = tera::dotted_pointer(context, field_name) else {
                         tracing::trace!("Field '{field_name}' is absent; trying the next parser");
                         continue 'parsers;
                     };
