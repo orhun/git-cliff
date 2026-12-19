@@ -847,6 +847,9 @@ pub fn run_with_changelog_modifier<'a>(
     if args.limit_tags.is_some() {
         config.git.limit_tags = args.limit_tags;
     }
+    if args.limit_releases.is_some() {
+        config.git.limit_releases = args.limit_releases;
+    }
     if let Some(include_path) = &args.include_path {
         config
             .git

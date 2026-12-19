@@ -40,6 +40,7 @@ processing_order = [
 ]
 limit_commits = 42
 limit_tags = 3
+limit_releases = 3
 recurse_submodules = false
 include_paths = ["src/", "doc/**/*.md"]
 exclude_paths = ["unrelated/"]
@@ -379,6 +380,16 @@ When no explicit commit range or `--latest`, `--current`, or `--unreleased` flag
 Setting this value to `0` is equivalent to not setting a limit.
 
 This value can be also overridden with using the `--limit-tags` argument.
+
+### limit_releases
+
+`limit_releases` is an **optional** integer number that limits the number of releases included in the generated changelog.
+
+Unlike `limit_tags`, which slices raw git tags before traversal, `limit_releases` is applied after filtering `skip_tags` and empty releases (and preserving `previous` release references). When unreleased changes are present, they count as one release toward the limit.
+
+Setting this value to `0` is equivalent to not setting a limit.
+
+This value can also be overridden using the `--limit-releases` argument.
 
 ### topo_order
 
