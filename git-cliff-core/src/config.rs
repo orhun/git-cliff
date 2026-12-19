@@ -163,6 +163,8 @@ pub struct GitConfig {
     pub count_tags: Option<Regex>,
     /// Limit the number of tags to process.
     pub limit_tags: Option<usize>,
+    /// Limit the number of releases included in the changelog.
+    pub limit_releases: Option<usize>,
     /// Include only the tags that belong to the current branch.
     pub use_branch_tags: bool,
     /// Order releases topologically instead of chronologically.

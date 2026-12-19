@@ -85,7 +85,9 @@ impl<'a> Changelog<'a> {
 
     /// Constructs an instance from a serialized context object.
     pub fn from_context<R: Read>(input: &mut R, config: Config) -> Result<Self> {
-        Changelog::build(serde_json::from_reader(input)?, config)
+        let mut changelog = Changelog::build(serde_json::from_reader(input)?, config)?;
+        changelog.apply_release_limit();
+        Ok(changelog)
     }
 
     /// Adds a key value pair to the template context.
@@ -242,6 +244,17 @@ impl<'a> Changelog<'a> {
                     self.releases[release_index].previous = None;
                 }
             }
+        }
+        self.apply_release_limit();
+    }
+
+    /// Truncates the processed releases according to `limit_releases`.
+    ///
+    /// A value of `0` is treated as no limit.
+    fn apply_release_limit(&mut self) {
+        if let Some(limit) = self.config.git.limit_releases.filter(|limit| *limit > 0) {
+            tracing::debug!("Limiting changelog to {limit} release(s)");
+            self.releases.truncate(limit);
         }
     }
 
@@ -1094,6 +1107,7 @@ mod test {
                 ignore_tags: None,
                 count_tags: None,
                 limit_tags: None,
+                limit_releases: None,
                 use_branch_tags: false,
                 topo_order: false,
                 topo_order_commits: true,
@@ -2173,6 +2187,127 @@ chore(deps): fix broken deps
             "# Changelog for new\n<!-- custom header boundary -->\n## New Release\n## Old Release",
             str::from_utf8(&out).unwrap_or_default()
         );
+
+        Ok(())
+    }
+
+    fn make_release<'a>(version: Option<&str>, id: &str, message: &str) -> Release<'a> {
+        Release {
+            version: version.map(String::from),
+            commits: vec![Commit::new(String::from(id), String::from(message))],
+            ..Default::default()
+        }
+    }
+
+    fn chain_releases<'a>(mut releases: Vec<Release<'a>>) -> Vec<Release<'a>> {
+        let mut previous: Option<Box<Release<'a>>> = None;
+        for release in &mut releases {
+            if let Some(mut prev) = previous.take() {
+                prev.previous = None;
+                release.previous = Some(prev);
+            }
+            previous = Some(Box::new(release.clone()));
+        }
+        releases
+    }
+
+    #[test]
+    fn process_releases_limits_count_after_skip_and_empty_filtering() -> Result<()> {
+        let (mut config, _) = get_test_data();
+        config.git.skip_tags = Regex::new("v3.*").ok();
+        config.git.limit_releases = Some(2);
+
+        let releases = chain_releases(vec![
+            make_release(Some("v1.0.0"), "1", "feat: one"),
+            Release {
+                version: Some(String::from("v2.0.0")),
+                ..Default::default()
+            },
+            make_release(Some("v3.0.0-beta.1"), "3", "feat: skipped"),
+            make_release(Some("v4.0.0"), "4", "feat: four"),
+            make_release(None, "5", "feat: unreleased"),
+        ]);
+
+        let changelog = Changelog::new(releases, config, None)?;
+        let versions: Vec<Option<&str>> = changelog
+            .releases
+            .iter()
+            .map(|r| r.version.as_deref())
+            .collect();
+        assert_eq!(vec![None, Some("v4.0.0")], versions);
+        assert_eq!(
+            Some("v1.0.0"),
+            changelog.releases[1]
+                .previous
+                .as_ref()
+                .and_then(|p| p.version.as_deref())
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn process_releases_limit_zero_and_oversized_keep_all() -> Result<()> {
+        let (mut config, _) = get_test_data();
+        config.git.skip_tags = None;
+        let base = vec![
+            make_release(Some("v1.0.0"), "1", "feat: one"),
+            make_release(Some("v2.0.0"), "2", "feat: two"),
+        ];
+
+        config.git.limit_releases = Some(0);
+        let zero = Changelog::new(base.clone(), config.clone(), None)?;
+        assert_eq!(2, zero.releases.len());
+
+        config.git.limit_releases = Some(10);
+        let oversized = Changelog::new(base, config, None)?;
+        assert_eq!(2, oversized.releases.len());
+
+        Ok(())
+    }
+
+    #[test]
+    fn process_releases_limit_preserves_previous_on_oldest_retained() -> Result<()> {
+        let (mut config, _) = get_test_data();
+        config.git.skip_tags = None;
+        config.git.limit_releases = Some(2);
+
+        let releases = chain_releases(vec![
+            make_release(Some("v1.0.0"), "1", "feat: one"),
+            make_release(Some("v2.0.0"), "2", "feat: two"),
+            make_release(Some("v3.0.0"), "3", "feat: three"),
+        ]);
+
+        let changelog = Changelog::new(releases, config, None)?;
+        let versions: Vec<Option<&str>> = changelog
+            .releases
+            .iter()
+            .map(|r| r.version.as_deref())
+            .collect();
+        assert_eq!(vec![Some("v3.0.0"), Some("v2.0.0")], versions);
+        assert_eq!(
+            Some("v1.0.0"),
+            changelog.releases[1]
+                .previous
+                .as_ref()
+                .and_then(|p| p.version.as_deref())
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn from_context_applies_limit_releases() -> Result<()> {
+        let (mut config, _) = get_test_data();
+        config.git.limit_releases = Some(1);
+        let input = vec![
+            make_release(Some("v3.0.0"), "3", "feat: three"),
+            make_release(Some("v2.0.0"), "2", "feat: two"),
+        ];
+        let context = Releases { releases: &input }.as_json()?;
+        let changelog = Changelog::from_context(&mut context.as_bytes(), config)?;
+        assert_eq!(1, changelog.releases.len());
+        assert_eq!(Some("v3.0.0"), changelog.releases[0].version.as_deref());
 
         Ok(())
     }

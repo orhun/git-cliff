@@ -57,6 +57,8 @@ export type Options = Partial<{
   countTags: string | string[];
   /** Limits the number of tags to process */
   limitTags: number;
+  /** Limits the number of releases in the changelog */
+  limitReleases: number;
   /** Sets commits that will be skipped in the changelog */
   skipCommit: string | string[];
   /** Prepends entries to the given changelog file */

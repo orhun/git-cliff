@@ -126,6 +126,7 @@ fn generate_changelog() -> Result<()> {
         ignore_tags: None,
         count_tags: None,
         limit_tags: None,
+        limit_releases: None,
         use_branch_tags: false,
         topo_order: false,
         topo_order_commits: true,

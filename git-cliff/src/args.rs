@@ -186,6 +186,9 @@ pub struct Opt {
     /// Limits the number of tags to process.
     #[arg(long, env = "GIT_CLIFF_LIMIT_TAGS", value_name = "N")]
     pub limit_tags: Option<usize>,
+    /// Limits the number of releases in the changelog.
+    #[arg(long, env = "GIT_CLIFF_LIMIT_RELEASES", value_name = "N")]
+    pub limit_releases: Option<usize>,
     /// Sets commits that will be skipped in the changelog.
     // Same one-value-per-occurrence constraint. A `value_delimiter` would be
     // safe here (SHA1s contain no spaces) but that is new behavior, not a fix,
@@ -845,5 +848,11 @@ mod tests {
             opt.skip_commit,
             Some(vec!["aaaaaaa".to_string(), "bbbbbbb".to_string()])
         );
+    }
+
+    #[test]
+    fn cli_limit_releases_parses_value() {
+        let opt = Opt::try_parse_from(["git-cliff", "--limit-releases", "3"]).expect("parse");
+        assert_eq!(opt.limit_releases, Some(3));
     }
 }
