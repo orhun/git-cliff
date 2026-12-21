@@ -204,7 +204,7 @@ impl<'cfg, 'sum> CommitProcessor<'cfg, 'sum> {
             if commit.conv.is_none() {
                 tracing::error!(
                     "Commit {id} is not conventional:\n{message}",
-                    id = &commit.id[..7],
+                    id = commit.id.get(..7).unwrap_or(&commit.id),
                     message = commit
                         .message
                         .lines()
@@ -231,7 +231,7 @@ impl<'cfg, 'sum> CommitProcessor<'cfg, 'sum> {
             if is_unmatched {
                 tracing::error!(
                     "Commit {id} was not matched by any commit parser:\n{message}",
-                    id = &commit.id[..7],
+                    id = commit.id.get(..7).unwrap_or(&commit.id),
                     message = commit
                         .message
                         .lines()
@@ -265,6 +265,63 @@ mod test {
 
     use super::*;
     use crate::config::{CommitParser, ProcessingStep};
+
+    /// Enables every event, as the CLI's subscriber does, so the fields of `tracing::error!` are
+    /// evaluated: with no subscriber they are skipped.
+    struct EveryEvent;
+
+    impl tracing::Subscriber for EveryEvent {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn checks_report_a_commit_with_an_id_shorter_than_seven_bytes() -> Result<()> {
+        // `--with-commit` builds commits with an empty id; reporting one must not panic.
+        let run = |toml: &str, id: &str| -> Result<Result<()>> {
+            let config = crate::config::Config::from_str(toml)?;
+            let mut commits = vec![Commit::new(id.to_string(), String::from("Update version"))];
+            Ok(tracing::subscriber::with_default(EveryEvent, || {
+                CommitProcessor::new(&config.git, &mut Summary::default()).run(&mut commits)
+            }))
+        };
+        let unconventional = run(
+            r#"
+            [git]
+            conventional_commits = true
+            filter_unconventional = false
+            require_conventional = true
+            "#,
+            "",
+        )?;
+        assert!(matches!(
+            unconventional,
+            Err(AppError::UnconventionalCommitsError(1))
+        ));
+
+        let unmatched = run(
+            r#"
+            [git]
+            conventional_commits = true
+            filter_unconventional = false
+            fail_on_unmatched_commit = true
+            commit_parsers = [{ message = "^feat", group = "Features" }]
+            "#,
+            "abc",
+        )?;
+        assert!(matches!(unmatched, Err(AppError::UnmatchedCommitsError(1))));
+
+        Ok(())
+    }
 
     #[test]
     fn list_keeps_legacy_behavior_when_order_is_unset() -> Result<()> {
