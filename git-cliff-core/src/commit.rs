@@ -13,9 +13,12 @@ use crate::error::{Error as AppError, Result};
 
 /// Regular expression for matching SHA1 and a following commit message
 /// separated by a whitespace.
+///
+/// The `s` flag lets the message span multiple lines (i.e. have a body and
+/// footers).
 //static SHA1_REGEX: Lazy<Regex> = lazy_regex!(r#"^\b([a-f0-9]{40})\b (.*)$"#);
 static SHA1_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\b([a-f0-9]{40})\b (.*)$").expect("valid SHA1 regex"));
+    LazyLock::new(|| Regex::new(r"(?s)^\b([a-f0-9]{40})\b (.*)$").expect("valid SHA1 regex"));
 
 /// Object representing a link
 #[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize)]
@@ -836,6 +839,19 @@ mod test {
             ),
             Commit::from(String::from(
                 "3bdd0e690c4cd5bd00e5201cc8ef3ce3fb235853 chore: do something"
+            ))
+        );
+
+        assert_eq!(
+            Commit::new(
+                String::from("8f55e69eba6e6ce811ace32bd84cc82215673cb6"),
+                String::from(
+                    "feat: do something\n\nSome details.\n\nBREAKING CHANGE: drop support"
+                )
+            ),
+            Commit::from(String::from(
+                "8f55e69eba6e6ce811ace32bd84cc82215673cb6 feat: do something\n\nSome \
+                 details.\n\nBREAKING CHANGE: drop support"
             ))
         );
 
