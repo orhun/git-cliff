@@ -206,7 +206,6 @@ macro_rules! update_release_metadata {
             ///
             /// - Commits: needed for associating the Git user with the GitHub username.
             /// - Pull requests: needed for generating the contributor list for the release.
-            #[allow(deprecated)]
             pub fn $fn(
                 &mut self,
                 mut commits: Vec<Box<dyn RemoteCommit>>,
@@ -224,37 +223,39 @@ macro_rules! update_release_metadata {
                             pr.merge_commit() == Some(v.id().clone()) ||
                                 pr.merge_commit() == sha_short
                         });
-                        commit.$remote.username = v.username();
-                        commit.$remote.pr_author = pull_request.and_then(|v| v.author());
-                        commit.$remote.pr_number = pull_request.map(|v| v.number());
-                        commit.$remote.pr_title = pull_request.and_then(|v| v.title().clone());
-                        commit.$remote.pr_labels =
-                            pull_request.map(|v| v.labels().clone()).unwrap_or_default();
+                        let remote_commit = RemoteContributor {
+                            username: v.username(),
+                            pr_author: pull_request.and_then(|v| v.author()),
+                            pr_title: pull_request.and_then(|v| v.title().clone()),
+                            pr_number: pull_request.map(|v| v.number()),
+                            pr_labels: pull_request.map(|v| v.labels().clone()).unwrap_or_default(),
+                            ..Default::default()
+                        };
                         if let Some(existing) = contributors
                             .iter_mut()
-                            .find(|v| commit.$remote.username == v.username)
+                            .find(|v| remote_commit.username == v.username)
                         {
-                            if let Some(pr_num) = commit.$remote.pr_number {
+                            if let Some(pr_num) = remote_commit.pr_number {
                                 if !existing.pr_numbers.contains(&pr_num) {
                                     existing.pr_numbers.push(pr_num);
                                 }
                             }
                         } else {
                             contributors.push(RemoteContributor {
-                                username: commit.$remote.username.clone(),
+                                username: remote_commit.username.clone(),
                                 // Left empty: contributors are deduplicated by
                                 // username, so one entry can cover pull requests
                                 // opened by different people. `pr_author` is only
                                 // unambiguous per commit.
                                 pr_author: None,
-                                pr_title: commit.$remote.pr_title.clone(),
-                                pr_number: commit.$remote.pr_number,
-                                pr_numbers: commit.$remote.pr_number.into_iter().collect(),
-                                pr_labels: commit.$remote.pr_labels.clone(),
+                                pr_title: remote_commit.pr_title.clone(),
+                                pr_number: remote_commit.pr_number,
+                                pr_numbers: remote_commit.pr_number.into_iter().collect(),
+                                pr_labels: remote_commit.pr_labels.clone(),
                                 is_first_time: false,
                             });
                         }
-                        commit.remote = Some(commit.$remote.clone());
+                        commit.remote = Some(remote_commit);
                         // if remote commit is the release commit store timestamp for
                         // use in calculation of first time
                         if Some(v.id().clone()) == self.commit_id {

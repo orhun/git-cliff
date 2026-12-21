@@ -8,7 +8,7 @@ use crate::config::Remote;
 use crate::error::{Error, Result};
 
 /// Template variables related to this remote.
-pub(crate) const TEMPLATE_VARIABLES: &[&str] = &["gitlab", "commit.gitlab", "commit.remote"];
+pub(crate) const TEMPLATE_VARIABLES: &[&str] = &["gitlab", "commit.remote"];
 
 /// Representation of a single GitLab Project.
 ///

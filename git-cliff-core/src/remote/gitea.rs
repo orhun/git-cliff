@@ -8,7 +8,7 @@ use crate::config::Remote;
 use crate::error::{Error, Result};
 
 /// Template variables related to this remote.
-pub(crate) const TEMPLATE_VARIABLES: &[&str] = &["gitea", "commit.gitea", "commit.remote"];
+pub(crate) const TEMPLATE_VARIABLES: &[&str] = &["gitea", "commit.remote"];
 
 /// Representation of a single commit.
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]

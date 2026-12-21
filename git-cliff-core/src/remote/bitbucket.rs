@@ -8,7 +8,7 @@ use crate::config::Remote;
 use crate::error::{Error, Result};
 
 /// Template variables related to this remote.
-pub(crate) const TEMPLATE_VARIABLES: &[&str] = &["bitbucket", "commit.bitbucket", "commit.remote"];
+pub(crate) const TEMPLATE_VARIABLES: &[&str] = &["bitbucket", "commit.remote"];
 
 /// Maximum number of entries to fetch for bitbucket pull requests.
 pub(crate) const BITBUCKET_MAX_PAGE_PRS: usize = 50;
