@@ -149,26 +149,6 @@ pub struct Commit<'a> {
     pub extra: Option<Value>,
     /// Remote metadata of the commit.
     pub remote: Option<crate::contributor::RemoteContributor>,
-    /// GitHub metadata of the commit.
-    #[cfg(feature = "github")]
-    #[deprecated(note = "Use `remote` field instead")]
-    pub github: crate::contributor::RemoteContributor,
-    /// GitLab metadata of the commit.
-    #[cfg(feature = "gitlab")]
-    #[deprecated(note = "Use `remote` field instead")]
-    pub gitlab: crate::contributor::RemoteContributor,
-    /// Gitea metadata of the commit.
-    #[cfg(feature = "gitea")]
-    #[deprecated(note = "Use `remote` field instead")]
-    pub gitea: crate::contributor::RemoteContributor,
-    /// Bitbucket metadata of the commit.
-    #[cfg(feature = "bitbucket")]
-    #[deprecated(note = "Use `remote` field instead")]
-    pub bitbucket: crate::contributor::RemoteContributor,
-    /// Azure DevOps metadata of the commit.
-    #[cfg(feature = "azure_devops")]
-    #[deprecated(note = "Use `remote` field instead")]
-    pub azure_devops: crate::contributor::RemoteContributor,
 
     /// Raw message of the normal commit, works as a placeholder for converting
     /// normal commit into conventional commit.
@@ -563,7 +543,6 @@ impl Commit<'_> {
 }
 
 impl Serialize for Commit<'_> {
-    #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -618,16 +597,6 @@ impl Serialize for Commit<'_> {
         commit.serialize_field("merge_commit", &self.merge_commit)?;
         commit.serialize_field("statistics", &self.statistics)?;
         commit.serialize_field("extra", &self.extra)?;
-        #[cfg(feature = "github")]
-        commit.serialize_field("github", &self.github)?;
-        #[cfg(feature = "gitlab")]
-        commit.serialize_field("gitlab", &self.gitlab)?;
-        #[cfg(feature = "gitea")]
-        commit.serialize_field("gitea", &self.gitea)?;
-        #[cfg(feature = "bitbucket")]
-        commit.serialize_field("bitbucket", &self.bitbucket)?;
-        #[cfg(feature = "azure_devops")]
-        commit.serialize_field("azure_devops", &self.azure_devops)?;
         if let Some(remote) = &self.remote {
             commit.serialize_field("remote", remote)?;
         }
@@ -1642,6 +1611,26 @@ Refs: #123
             "Expected error because `author.name` did not match the given pattern, but got Ok"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn serialize_remote_metadata_only_under_remote() -> Result<()> {
+        let commit = Commit {
+            remote: Some(crate::contributor::RemoteContributor {
+                username: Some(String::from("orhun")),
+                ..Default::default()
+            }),
+            ..Commit::new(String::from("123123"), String::from("feat: add remote"))
+        };
+        let value = serde_json::to_value(&commit)?;
+        for removed in ["github", "gitlab", "gitea", "bitbucket", "azure_devops"] {
+            assert!(
+                value.get(removed).is_none(),
+                "`{removed}` is still serialized"
+            );
+        }
+        assert_eq!(Some("orhun"), value["remote"]["username"].as_str());
         Ok(())
     }
 }

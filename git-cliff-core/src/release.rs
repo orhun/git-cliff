@@ -986,20 +986,10 @@ mod test {
             .map(|v| Box::new(v) as Box<dyn RemotePullRequest>)
             .collect(),
         )?;
-        #[allow(deprecated)]
         let expected_commits = vec![
             Commit {
                 id: String::from("1d244937ee6ceb8e0314a4a201ba93a7a61f2071"),
                 message: String::from("add github integration"),
-                github: RemoteContributor {
-                    username: Some(String::from("orhun")),
-                    pr_author: Some(String::from("author-1")),
-                    pr_title: Some(String::from("1")),
-                    pr_number: Some(42),
-                    pr_numbers: vec![],
-                    pr_labels: vec![String::from("rust")],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("orhun")),
                     pr_author: Some(String::from("author-1")),
@@ -1014,15 +1004,6 @@ mod test {
             Commit {
                 id: String::from("21f6aa587fcb772de13f2fde0e92697c51f84162"),
                 message: String::from("fix github integration"),
-                github: RemoteContributor {
-                    username: Some(String::from("orhun")),
-                    pr_author: Some(String::from("author-2")),
-                    pr_title: Some(String::from("2")),
-                    pr_number: Some(66),
-                    pr_numbers: vec![],
-                    pr_labels: vec![String::from("rust")],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("orhun")),
                     pr_author: Some(String::from("author-2")),
@@ -1037,15 +1018,6 @@ mod test {
             Commit {
                 id: String::from("35d8c6b6329ecbcf131d7df02f93c3bbc5ba5973"),
                 message: String::from("update metadata"),
-                github: RemoteContributor {
-                    username: Some(String::from("nuhro")),
-                    pr_author: Some(String::from("author-3")),
-                    pr_title: Some(String::from("3")),
-                    pr_number: Some(53),
-                    pr_numbers: vec![],
-                    pr_labels: vec![String::from("deps")],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("nuhro")),
                     pr_author: Some(String::from("author-3")),
@@ -1060,15 +1032,6 @@ mod test {
             Commit {
                 id: String::from("4d3ffe4753b923f4d7807c490e650e6624a12074"),
                 message: String::from("do some stuff"),
-                github: RemoteContributor {
-                    username: Some(String::from("awesome_contributor")),
-                    pr_author: Some(String::from("author-4")),
-                    pr_title: Some(String::from("4")),
-                    pr_number: Some(1_000),
-                    pr_numbers: vec![],
-                    pr_labels: vec![String::from("deps")],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("awesome_contributor")),
                     pr_author: Some(String::from("author-4")),
@@ -1083,15 +1046,6 @@ mod test {
             Commit {
                 id: String::from("5a55e92e5a62dc5bf9872ffb2566959fad98bd05"),
                 message: String::from("alright"),
-                github: RemoteContributor {
-                    username: Some(String::from("orhun")),
-                    pr_author: Some(String::from("author-5")),
-                    pr_title: Some(String::from("5")),
-                    pr_number: Some(999_999),
-                    pr_numbers: vec![],
-                    pr_labels: vec![String::from("github")],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("orhun")),
                     pr_author: Some(String::from("author-5")),
@@ -1106,15 +1060,6 @@ mod test {
             Commit {
                 id: String::from("6c34967147560ea09658776d4901709139b4ad66"),
                 message: String::from("should be fine"),
-                github: RemoteContributor {
-                    username: Some(String::from("someone")),
-                    pr_author: None,
-                    pr_title: None,
-                    pr_number: None,
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("someone")),
                     pr_author: None,
@@ -1386,20 +1331,10 @@ mod test {
                 labels: vec![String::from("rust")],
             })],
         )?;
-        #[allow(deprecated)]
         let expected_commits = vec![
             Commit {
                 id: String::from("1d244937ee6ceb8e0314a4a201ba93a7a61f2071"),
                 message: String::from("add github integration"),
-                gitlab: RemoteContributor {
-                    username: Some(String::from("orhun")),
-                    pr_author: Some(String::from("author-1")),
-                    pr_title: Some(String::from("1")),
-                    pr_number: Some(1),
-                    pr_numbers: vec![],
-                    pr_labels: vec![String::from("rust")],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("orhun")),
                     pr_author: Some(String::from("author-1")),
@@ -1414,15 +1349,6 @@ mod test {
             Commit {
                 id: String::from("21f6aa587fcb772de13f2fde0e92697c51f84162"),
                 message: String::from("fix github integration"),
-                gitlab: RemoteContributor {
-                    username: Some(String::from("orhun")),
-                    pr_author: None,
-                    pr_title: None,
-                    pr_number: None,
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("orhun")),
                     pr_author: None,
@@ -1437,15 +1363,6 @@ mod test {
             Commit {
                 id: String::from("35d8c6b6329ecbcf131d7df02f93c3bbc5ba5973"),
                 message: String::from("update metadata"),
-                gitlab: RemoteContributor {
-                    username: Some(String::from("nuhro")),
-                    pr_author: None,
-                    pr_title: None,
-                    pr_number: None,
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("nuhro")),
                     pr_author: None,
@@ -1460,15 +1377,6 @@ mod test {
             Commit {
                 id: String::from("4d3ffe4753b923f4d7807c490e650e6624a12074"),
                 message: String::from("do some stuff"),
-                gitlab: RemoteContributor {
-                    username: Some(String::from("awesome_contributor")),
-                    pr_author: None,
-                    pr_title: None,
-                    pr_number: None,
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("awesome_contributor")),
                     pr_author: None,
@@ -1483,15 +1391,6 @@ mod test {
             Commit {
                 id: String::from("5a55e92e5a62dc5bf9872ffb2566959fad98bd05"),
                 message: String::from("alright"),
-                gitlab: RemoteContributor {
-                    username: Some(String::from("orhun")),
-                    pr_author: None,
-                    pr_title: None,
-                    pr_number: None,
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("orhun")),
                     pr_author: None,
@@ -1506,15 +1405,6 @@ mod test {
             Commit {
                 id: String::from("6c34967147560ea09658776d4901709139b4ad66"),
                 message: String::from("should be fine"),
-                gitlab: RemoteContributor {
-                    username: Some(String::from("someone")),
-                    pr_author: None,
-                    pr_title: None,
-                    pr_number: None,
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("someone")),
                     pr_author: None,
@@ -1775,20 +1665,10 @@ mod test {
             .map(|v| Box::new(v) as Box<dyn RemotePullRequest>)
             .collect(),
         )?;
-        #[allow(deprecated)]
         let expected_commits = vec![
             Commit {
                 id: String::from("1d244937ee6ceb8e0314a4a201ba93a7a61f2071"),
                 message: String::from("add github integration"),
-                gitea: RemoteContributor {
-                    username: Some(String::from("orhun")),
-                    pr_author: Some(String::from("author-1")),
-                    pr_title: Some(String::from("1")),
-                    pr_number: Some(42),
-                    pr_numbers: vec![],
-                    pr_labels: vec![String::from("rust")],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("orhun")),
                     pr_author: Some(String::from("author-1")),
@@ -1803,15 +1683,6 @@ mod test {
             Commit {
                 id: String::from("21f6aa587fcb772de13f2fde0e92697c51f84162"),
                 message: String::from("fix github integration"),
-                gitea: RemoteContributor {
-                    username: Some(String::from("orhun")),
-                    pr_author: Some(String::from("author-2")),
-                    pr_title: Some(String::from("2")),
-                    pr_number: Some(66),
-                    pr_numbers: vec![],
-                    pr_labels: vec![String::from("rust")],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("orhun")),
                     pr_author: Some(String::from("author-2")),
@@ -1826,15 +1697,6 @@ mod test {
             Commit {
                 id: String::from("35d8c6b6329ecbcf131d7df02f93c3bbc5ba5973"),
                 message: String::from("update metadata"),
-                gitea: RemoteContributor {
-                    username: Some(String::from("nuhro")),
-                    pr_author: Some(String::from("author-3")),
-                    pr_title: Some(String::from("3")),
-                    pr_number: Some(53),
-                    pr_numbers: vec![],
-                    pr_labels: vec![String::from("deps")],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("nuhro")),
                     pr_author: Some(String::from("author-3")),
@@ -1849,15 +1711,6 @@ mod test {
             Commit {
                 id: String::from("4d3ffe4753b923f4d7807c490e650e6624a12074"),
                 message: String::from("do some stuff"),
-                gitea: RemoteContributor {
-                    username: Some(String::from("awesome_contributor")),
-                    pr_author: Some(String::from("author-4")),
-                    pr_title: Some(String::from("4")),
-                    pr_number: Some(1_000),
-                    pr_numbers: vec![],
-                    pr_labels: vec![String::from("deps")],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("awesome_contributor")),
                     pr_author: Some(String::from("author-4")),
@@ -1872,15 +1725,6 @@ mod test {
             Commit {
                 id: String::from("5a55e92e5a62dc5bf9872ffb2566959fad98bd05"),
                 message: String::from("alright"),
-                gitea: RemoteContributor {
-                    username: Some(String::from("orhun")),
-                    pr_author: Some(String::from("author-5")),
-                    pr_title: Some(String::from("5")),
-                    pr_number: Some(999_999),
-                    pr_numbers: vec![],
-                    pr_labels: vec![String::from("github")],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("orhun")),
                     pr_author: Some(String::from("author-5")),
@@ -1895,15 +1739,6 @@ mod test {
             Commit {
                 id: String::from("6c34967147560ea09658776d4901709139b4ad66"),
                 message: String::from("should be fine"),
-                gitea: RemoteContributor {
-                    username: Some(String::from("someone")),
-                    pr_author: None,
-                    pr_title: None,
-                    pr_number: None,
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("someone")),
                     pr_author: None,
@@ -2112,20 +1947,10 @@ mod test {
                 },
             })],
         )?;
-        #[allow(deprecated)]
         let expected_commits = vec![
             Commit {
                 id: String::from("1d244937ee6ceb8e0314a4a201ba93a7a61f2071"),
                 message: String::from("add bitbucket integration"),
-                bitbucket: RemoteContributor {
-                    username: Some(String::from("orhun")),
-                    pr_author: Some(String::from("author-1")),
-                    pr_title: Some(String::from("1")),
-                    pr_number: Some(1),
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("orhun")),
                     pr_author: Some(String::from("author-1")),
@@ -2140,15 +1965,6 @@ mod test {
             Commit {
                 id: String::from("21f6aa587fcb772de13f2fde0e92697c51f84162"),
                 message: String::from("fix bitbucket integration"),
-                bitbucket: RemoteContributor {
-                    username: Some(String::from("orhun")),
-                    pr_author: None,
-                    pr_title: None,
-                    pr_number: None,
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("orhun")),
                     pr_author: None,
@@ -2163,15 +1979,6 @@ mod test {
             Commit {
                 id: String::from("35d8c6b6329ecbcf131d7df02f93c3bbc5ba5973"),
                 message: String::from("update metadata"),
-                bitbucket: RemoteContributor {
-                    username: Some(String::from("nuhro")),
-                    pr_author: None,
-                    pr_title: None,
-                    pr_number: None,
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("nuhro")),
                     pr_author: None,
@@ -2186,15 +1993,6 @@ mod test {
             Commit {
                 id: String::from("4d3ffe4753b923f4d7807c490e650e6624a12074"),
                 message: String::from("do some stuff"),
-                bitbucket: RemoteContributor {
-                    username: Some(String::from("awesome_contributor")),
-                    pr_author: None,
-                    pr_title: None,
-                    pr_number: None,
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("awesome_contributor")),
                     pr_author: None,
@@ -2209,15 +2007,6 @@ mod test {
             Commit {
                 id: String::from("5a55e92e5a62dc5bf9872ffb2566959fad98bd05"),
                 message: String::from("alright"),
-                bitbucket: RemoteContributor {
-                    username: Some(String::from("orhun")),
-                    pr_author: None,
-                    pr_title: None,
-                    pr_number: None,
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("orhun")),
                     pr_author: None,
@@ -2232,15 +2021,6 @@ mod test {
             Commit {
                 id: String::from("6c34967147560ea09658776d4901709139b4ad66"),
                 message: String::from("should be fine"),
-                bitbucket: RemoteContributor {
-                    username: Some(String::from("someone")),
-                    pr_author: None,
-                    pr_title: None,
-                    pr_number: None,
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("someone")),
                     pr_author: None,
@@ -2458,20 +2238,10 @@ mod test {
                 labels: vec![],
             })],
         )?;
-        #[allow(deprecated)]
         let expected_commits = vec![
             Commit {
                 id: String::from("1d244937ee6ceb8e0314a4a201ba93a7a61f2071"),
                 message: String::from("add azure devops integration"),
-                azure_devops: RemoteContributor {
-                    username: Some(String::from("orhun")),
-                    pr_author: Some(String::from("author-1")),
-                    pr_title: Some(String::from("1")),
-                    pr_number: Some(42),
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("orhun")),
                     pr_author: Some(String::from("author-1")),
@@ -2486,15 +2256,6 @@ mod test {
             Commit {
                 id: String::from("21f6aa587fcb772de13f2fde0e92697c51f84162"),
                 message: String::from("fix azure devops integration"),
-                azure_devops: RemoteContributor {
-                    username: Some(String::from("orhun")),
-                    pr_author: None,
-                    pr_title: None,
-                    pr_number: None,
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("orhun")),
                     pr_author: None,
@@ -2509,15 +2270,6 @@ mod test {
             Commit {
                 id: String::from("35d8c6b6329ecbcf131d7df02f93c3bbc5ba5973"),
                 message: String::from("update metadata"),
-                azure_devops: RemoteContributor {
-                    username: Some(String::from("nuhro")),
-                    pr_author: None,
-                    pr_title: None,
-                    pr_number: None,
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("nuhro")),
                     pr_author: None,
@@ -2532,15 +2284,6 @@ mod test {
             Commit {
                 id: String::from("4d3ffe4753b923f4d7807c490e650e6624a12074"),
                 message: String::from("do some stuff"),
-                azure_devops: RemoteContributor {
-                    username: Some(String::from("awesome_contributor")),
-                    pr_author: None,
-                    pr_title: None,
-                    pr_number: None,
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("awesome_contributor")),
                     pr_author: None,
@@ -2555,15 +2298,6 @@ mod test {
             Commit {
                 id: String::from("5a55e92e5a62dc5bf9872ffb2566959fad98bd05"),
                 message: String::from("alright"),
-                azure_devops: RemoteContributor {
-                    username: Some(String::from("orhun")),
-                    pr_author: None,
-                    pr_title: None,
-                    pr_number: None,
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("orhun")),
                     pr_author: None,
@@ -2578,15 +2312,6 @@ mod test {
             Commit {
                 id: String::from("6c34967147560ea09658776d4901709139b4ad66"),
                 message: String::from("should be fine"),
-                azure_devops: RemoteContributor {
-                    username: Some(String::from("someone")),
-                    pr_author: None,
-                    pr_title: None,
-                    pr_number: None,
-                    pr_numbers: vec![],
-                    pr_labels: vec![],
-                    is_first_time: false,
-                },
                 remote: Some(RemoteContributor {
                     username: Some(String::from("someone")),
                     pr_author: None,

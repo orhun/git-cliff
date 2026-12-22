@@ -8,12 +8,8 @@ use crate::config::Remote;
 use crate::error::{Error, Result};
 
 /// Template variables related to this remote.
-pub(crate) const TEMPLATE_VARIABLES: &[&str] = &[
-    "azure_devops",
-    "commit.azure_devops",
-    "commit.remote",
-    "remote.azure_devops",
-];
+pub(crate) const TEMPLATE_VARIABLES: &[&str] =
+    &["azure_devops", "commit.remote", "remote.azure_devops"];
 
 /// Representation of a single commit.
 ///

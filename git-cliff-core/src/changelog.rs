@@ -780,42 +780,29 @@ fn warn_if_remote_template_variables_without_feature(changelog: &Changelog<'_>) 
         };
     }
 
-    warn_missing_feature!(
-        "github",
-        &["github", "commit.github"],
-        "github.contributors"
-    );
-    warn_missing_feature!(
-        "gitlab",
-        &["gitlab", "commit.gitlab"],
-        "gitlab.contributors"
-    );
-    warn_missing_feature!("gitea", &["gitea", "commit.gitea"], "gitea.contributors");
-    warn_missing_feature!(
-        "bitbucket",
-        &["bitbucket", "commit.bitbucket"],
-        "bitbucket.contributors"
-    );
+    warn_missing_feature!("github", &["github"], "github.contributors");
+    warn_missing_feature!("gitlab", &["gitlab"], "gitlab.contributors");
+    warn_missing_feature!("gitea", &["gitea"], "gitea.contributors");
+    warn_missing_feature!("bitbucket", &["bitbucket"], "bitbucket.contributors");
     warn_missing_feature!(
         "azure_devops",
-        &["azure_devops", "commit.azure_devops"],
+        &["azure_devops"],
         "azure_devops.contributors"
     );
 }
 
 fn get_body_template(config: &Config, trim: bool) -> Result<Template> {
     let template = Template::new("body", config.changelog.body.clone(), trim)?;
-    let deprecated_vars = [
+    let removed_vars = [
         "commit.github",
         "commit.gitea",
         "commit.gitlab",
         "commit.bitbucket",
         "commit.azure_devops",
     ];
-    if template.contains_variable(&deprecated_vars) {
+    if template.contains_variable(&removed_vars) {
         tracing::warn!(
-            "Variables {deprecated_vars:?} are deprecated and will be removed in the future. Use \
-             `commit.remote` instead."
+            "Variables {removed_vars:?} have been removed. Use `commit.remote` instead."
         );
     }
     Ok(template)
