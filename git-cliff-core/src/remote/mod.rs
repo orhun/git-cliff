@@ -290,3 +290,144 @@ macro_rules! update_release_metadata {
         }
     };
 }
+
+#[cfg(test)]
+mod test {
+    use pretty_assertions::assert_eq;
+    use secrecy::SecretString;
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct TestCommit;
+
+    impl RemoteCommit for TestCommit {
+        fn id(&self) -> String {
+            String::from("1d244937ee6ceb8e0314a4a201ba93a7a61f2071")
+        }
+
+        fn username(&self) -> Option<String> {
+            None
+        }
+
+        fn timestamp(&self) -> Option<i64> {
+            None
+        }
+    }
+
+    #[derive(Clone)]
+    struct TestPullRequest;
+
+    impl RemotePullRequest for TestPullRequest {
+        fn number(&self) -> i64 {
+            42
+        }
+
+        fn title(&self) -> Option<String> {
+            None
+        }
+
+        fn labels(&self) -> Vec<String> {
+            vec![]
+        }
+
+        fn merge_commit(&self) -> Option<String> {
+            None
+        }
+    }
+
+    struct TestClient {
+        remote: Remote,
+    }
+
+    impl RemoteClient for TestClient {
+        const API_URL: &'static str = "https://api.example.com";
+        // Not set anywhere, so these tests don't depend on the environment.
+        const API_URL_ENV: &'static str = "GIT_CLIFF_REMOTE_MOD_TEST_API_URL";
+
+        fn remote(&self) -> Remote {
+            self.remote.clone()
+        }
+
+        fn client(&self) -> ClientWithMiddleware {
+            ClientBuilder::new(Client::new()).build()
+        }
+    }
+
+    #[test]
+    fn convert_to_unix_timestamp() {
+        assert_eq!(
+            0,
+            TestCommit.convert_to_unix_timestamp("1970-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            1_626_610_479,
+            TestCommit.convert_to_unix_timestamp("2021-07-18T12:14:39Z")
+        );
+        assert_eq!(
+            1_626_610_479,
+            TestCommit.convert_to_unix_timestamp("2021-07-18T15:14:39+03:00")
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "failed to parse date")]
+    fn convert_to_unix_timestamp_rejects_a_date_without_time() {
+        TestCommit.convert_to_unix_timestamp("2021-07-18");
+    }
+
+    #[test]
+    fn pull_request_author_defaults_to_none() {
+        assert_eq!(None, TestPullRequest.author());
+    }
+
+    #[test]
+    fn api_url_defaults_to_the_client_url() {
+        let client = TestClient {
+            remote: Remote::default(),
+        };
+        assert_eq!("https://api.example.com", client.api_url());
+    }
+
+    #[test]
+    fn api_url_uses_the_configured_url() {
+        let client = TestClient {
+            remote: Remote {
+                api_url: Some(String::from("https://git.example.com/api")),
+                ..Default::default()
+            },
+        };
+        assert_eq!("https://git.example.com/api", client.api_url());
+    }
+
+    #[test]
+    fn create_client_requires_owner_and_repo() {
+        for remote in [
+            Remote::default(),
+            Remote {
+                owner: String::from("orhun"),
+                ..Default::default()
+            },
+            Remote {
+                repo: String::from("git-cliff"),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                remote.create_client("application/json"),
+                Err(Error::RemoteNotSetError)
+            ));
+        }
+    }
+
+    #[test]
+    fn create_client_with_owner_repo_and_token() {
+        let remote = Remote {
+            owner: String::from("orhun"),
+            repo: String::from("git-cliff"),
+            token: Some(SecretString::new(String::from("token"))),
+            ..Default::default()
+        };
+        assert!(remote.create_client("application/json").is_ok());
+    }
+}
