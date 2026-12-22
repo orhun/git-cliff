@@ -508,7 +508,7 @@ fn process_repository<'a>(
         releases.last_mut().unwrap().previous = Some(Box::new(previous_release));
     }
 
-    if args.sort == Sort::Newest {
+    if args.sort == Some(Sort::Newest) {
         for release in &mut releases {
             release.commits.reverse();
         }
@@ -563,13 +563,13 @@ fn process_repository<'a>(
         // Set the commit ranges for all releases
         if !release.commits.is_empty() {
             release.commit_range = Some(match args.sort {
-                Sort::Oldest => Range::new(
-                    release.commits.first().unwrap(),
+                Some(Sort::Newest) => Range::new(
                     release.commits.last().unwrap(),
+                    release.commits.first().unwrap(),
                 ),
-                Sort::Newest => Range::new(
-                    release.commits.last().unwrap(),
+                _ => Range::new(
                     release.commits.first().unwrap(),
+                    release.commits.last().unwrap(),
                 ),
             });
         }
@@ -745,9 +745,12 @@ pub fn run_with_changelog_modifier<'a>(
     } {
         config.changelog.body = body;
     }
-    if args.sort == Sort::Oldest {
-        args.sort = Sort::from_str(&config.git.sort_commits, true)
-            .expect("Incorrect config value for 'sort_commits'");
+    if args.sort.is_none() {
+        args.sort = Some(
+            Sort::from_str(&config.git.sort_commits, true).map_err(|err| {
+                Error::ArgumentError(format!("Incorrect config value for 'sort_commits': {err}"))
+            })?,
+        );
     }
     if !args.topo_order {
         args.topo_order = config.git.topo_order;

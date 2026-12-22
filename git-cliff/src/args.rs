@@ -281,12 +281,8 @@ pub struct Opt {
     #[arg(short, long, value_name = "PART", value_enum)]
     pub strip: Option<Strip>,
     /// Sets sorting of the commits inside sections.
-    #[arg(
-		long,
-		value_enum,
-		default_value_t = Sort::Oldest
-	)]
-    pub sort: Sort,
+    #[arg(long, value_enum)]
+    pub sort: Option<Sort>,
     /// Sets the GitHub API token.
     #[arg(
 		long,
