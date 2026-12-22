@@ -541,17 +541,33 @@ pub struct LinkParser {
 
 impl Config {
     /// Reads the config file contents from project manifest (e.g. Cargo.toml,
-    /// pyproject.toml)
+    /// pyproject.toml) in the current directory.
     pub fn read_from_manifest() -> Result<Option<String>> {
+        Self::read_from_manifest_in(Path::new("."))
+    }
+
+    /// Reads the config file contents from project manifest (e.g. Cargo.toml,
+    /// pyproject.toml) in the given directory.
+    pub fn read_from_manifest_in(dir: &Path) -> Result<Option<String>> {
         for info in &(*MANIFEST_INFO) {
-            if info.path.exists() {
-                let contents = fs::read_to_string(&info.path)?;
-                if info.regex.is_match(&contents) {
-                    return Ok(Some(info.regex.replace_all(&contents, "[").to_string()));
-                }
+            if let Some(contents) = Self::read_manifest_file(&dir.join(&info.path), &info.regex)? {
+                return Ok(Some(contents));
             }
         }
         Ok(None)
+    }
+
+    /// Reads git-cliff configuration embedded in a project manifest file.
+    fn read_manifest_file(path: &Path, regex: &Regex) -> Result<Option<String>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let contents = fs::read_to_string(path)?;
+        if regex.is_match(&contents) {
+            Ok(Some(regex.replace_all(&contents, "[").to_string()))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Parses the config file and returns the values.
@@ -561,10 +577,10 @@ impl Config {
 
     /// Loads the config file and applies the chosen changelog style, if any.
     pub fn load_with_style(path: &Path, style: Option<&str>) -> Result<Config> {
-        if MANIFEST_INFO
+        if let Some(info) = MANIFEST_INFO
             .iter()
-            .any(|v| path.file_name() == v.path.file_name()) &&
-            let Some(contents) = Self::read_from_manifest()?
+            .find(|v| path.file_name() == v.path.file_name()) &&
+            let Some(contents) = Self::read_manifest_file(path, &info.regex)?
         {
             return Self::parse_with_style(&contents, style);
         }
