@@ -697,7 +697,9 @@ pub fn run_with_changelog_modifier<'a>(
             tracing::info!("Using configuration from: {}", config_path.display());
         }
         Config::load_with_style(&config_path, style)?
-    } else if let Some(contents) = Config::read_from_manifest()? {
+    } else if let Some(contents) =
+        Config::read_from_manifest_in(args.workdir.as_deref().unwrap_or(Path::new(".")))?
+    {
         Config::parse_with_style(&contents, style)?
     } else {
         #[allow(clippy::unnecessary_debug_formatting)]
