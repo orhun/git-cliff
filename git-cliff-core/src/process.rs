@@ -264,7 +264,7 @@ mod test {
     use regex::Regex;
 
     use super::*;
-    use crate::config::{CommitParser, ProcessingStep};
+    use crate::config::{CommitParser, LinkParser, ProcessingStep, TextProcessor};
 
     #[test]
     fn list_keeps_legacy_behavior_when_order_is_unset() -> Result<()> {
@@ -420,6 +420,281 @@ mod test {
             CommitProcessor::new(&cfg, &mut Summary::default()).run(&mut commits)?;
             assert!(commits.is_empty());
         }
+
+        Ok(())
+    }
+
+    fn ordered_config(order: Vec<ProcessingStep>) -> GitConfig {
+        GitConfig {
+            processing_order: Some(order),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn require_conventional_reports_unconventional_commits() {
+        let mut commits = vec![
+            Commit::new(String::from("1111111"), String::from("feat: add a thing")),
+            Commit::new(String::from("2222222"), String::from("not conventional")),
+            Commit::new(
+                String::from("3333333"),
+                String::from("also not conventional"),
+            ),
+        ];
+        let cfg = GitConfig {
+            conventional_commits: true,
+            require_conventional: true,
+            ..Default::default()
+        };
+
+        let result = CommitProcessor::new(&cfg, &mut Summary::default()).run(&mut commits);
+        assert!(matches!(
+            result,
+            Err(AppError::UnconventionalCommitsError(2))
+        ));
+    }
+
+    #[test]
+    fn require_conventional_passes_when_all_commits_are_conventional() -> Result<()> {
+        let mut commits = vec![
+            Commit::new(String::from("1111111"), String::from("feat: add a thing")),
+            Commit::new(
+                String::from("2222222"),
+                String::from("fix(core): fix a thing"),
+            ),
+        ];
+        let cfg = GitConfig {
+            conventional_commits: true,
+            require_conventional: true,
+            ..Default::default()
+        };
+
+        CommitProcessor::new(&cfg, &mut Summary::default()).run(&mut commits)?;
+        assert_eq!(commits.len(), 2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn fail_on_unmatched_commit_reports_commits_without_group() {
+        let mut commits = vec![
+            Commit::new(String::from("1111111"), String::from("feat: add a thing")),
+            Commit::new(String::from("2222222"), String::from("docs: write a thing")),
+        ];
+        let cfg = GitConfig {
+            conventional_commits: true,
+            fail_on_unmatched_commit: true,
+            commit_parsers: vec![CommitParser {
+                message: Regex::new("^feat").ok(),
+                group: Some(String::from("Features")),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let result = CommitProcessor::new(&cfg, &mut Summary::default()).run(&mut commits);
+        assert!(matches!(result, Err(AppError::UnmatchedCommitsError(1))));
+    }
+
+    #[test]
+    fn ordered_conventional_step_drops_unconventional_when_filtered() -> Result<()> {
+        let mut commits = vec![
+            Commit::new(String::from("1111111"), String::from("feat: add a thing")),
+            Commit::new(String::from("2222222"), String::from("not conventional")),
+        ];
+        let cfg = GitConfig {
+            conventional_commits: true,
+            filter_unconventional: true,
+            ..ordered_config(vec![ProcessingStep::ConventionalCommits])
+        };
+        let mut summary = Summary::default();
+
+        CommitProcessor::new(&cfg, &mut summary).run(&mut commits)?;
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].id, "1111111");
+        assert!(commits[0].conv.is_some());
+        assert_eq!(summary.processed, 2);
+        assert_eq!(
+            summary
+                .by_kind
+                .get(&crate::summary::CommitProcessingErrorKind::Parse),
+            Some(&1)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_conventional_step_keeps_unconventional_when_not_filtered() -> Result<()> {
+        let mut commits = vec![
+            Commit::new(String::from("1111111"), String::from("feat: add a thing")),
+            Commit::new(String::from("2222222"), String::from("not conventional")),
+        ];
+        let cfg = GitConfig {
+            conventional_commits: true,
+            filter_unconventional: false,
+            ..ordered_config(vec![ProcessingStep::ConventionalCommits])
+        };
+
+        CommitProcessor::new(&cfg, &mut Summary::default()).run(&mut commits)?;
+        assert_eq!(commits.len(), 2);
+        assert!(commits[0].conv.is_some());
+        assert!(commits[1].conv.is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_conventional_step_is_noop_when_disabled() -> Result<()> {
+        let mut commits = vec![Commit::new(
+            String::from("1111111"),
+            String::from("feat: add a thing"),
+        )];
+        let cfg = GitConfig {
+            conventional_commits: false,
+            ..ordered_config(vec![ProcessingStep::ConventionalCommits])
+        };
+
+        CommitProcessor::new(&cfg, &mut Summary::default()).run(&mut commits)?;
+        assert_eq!(commits.len(), 1);
+        assert!(commits[0].conv.is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_preprocessors_rewrite_commit_messages() -> Result<()> {
+        let mut commits = vec![Commit::new(
+            String::from("1111111"),
+            String::from("fix: handle issue #42"),
+        )];
+        let cfg = GitConfig {
+            commit_preprocessors: vec![TextProcessor {
+                pattern: Regex::new(r"#(\d+)").expect("valid regex"),
+                replace: Some(String::from("GH-${1}")),
+                replace_command: None,
+            }],
+            ..ordered_config(vec![ProcessingStep::CommitPreprocessors])
+        };
+
+        CommitProcessor::new(&cfg, &mut Summary::default()).run(&mut commits)?;
+        assert_eq!(commits[0].message, "fix: handle issue GH-42");
+
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_split_ignores_empty_lines_and_clears_links() -> Result<()> {
+        let mut commit = Commit::new(
+            String::from("1111111"),
+            String::from("feat: first\n\nfix: second\n"),
+        );
+        commit.links.push(crate::commit::Link {
+            text: String::from("#1"),
+            href: String::from("https://example.com/1"),
+        });
+        let mut commits = vec![commit];
+        let cfg = GitConfig {
+            split_commits: true,
+            ..ordered_config(vec![ProcessingStep::SplitCommits])
+        };
+
+        CommitProcessor::new(&cfg, &mut Summary::default()).run(&mut commits)?;
+        let messages: Vec<&str> = commits.iter().map(|c| c.message.as_str()).collect();
+        assert_eq!(messages, vec!["feat: first", "fix: second"]);
+        assert!(commits.iter().all(|c| c.links.is_empty()));
+        assert!(commits.iter().all(|c| c.id == "1111111"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_split_is_noop_when_disabled() -> Result<()> {
+        let mut commits = vec![Commit::new(
+            String::from("1111111"),
+            String::from("feat: first\nfix: second"),
+        )];
+        let cfg = GitConfig {
+            split_commits: false,
+            ..ordered_config(vec![ProcessingStep::SplitCommits])
+        };
+
+        CommitProcessor::new(&cfg, &mut Summary::default()).run(&mut commits)?;
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].message, "feat: first\nfix: second");
+
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_link_parsers_collect_links_without_filtering() -> Result<()> {
+        let mut commits = vec![
+            Commit::new(
+                String::from("1111111"),
+                String::from("fix: closes #12 and #34"),
+            ),
+            Commit::new(
+                String::from("2222222"),
+                String::from("chore: no links here"),
+            ),
+        ];
+        let cfg = GitConfig {
+            link_parsers: vec![LinkParser {
+                pattern: Regex::new(r"#(\d+)").expect("valid regex"),
+                href: String::from("https://example.com/issues/$1"),
+                text: Some(String::from("issue $1")),
+            }],
+            ..ordered_config(vec![ProcessingStep::LinkParsers])
+        };
+
+        CommitProcessor::new(&cfg, &mut Summary::default()).run(&mut commits)?;
+        assert_eq!(commits.len(), 2);
+        let links: Vec<(&str, &str)> = commits[0]
+            .links
+            .iter()
+            .map(|l| (l.text.as_str(), l.href.as_str()))
+            .collect();
+        assert_eq!(links, vec![
+            ("issue 12", "https://example.com/issues/12"),
+            ("issue 34", "https://example.com/issues/34"),
+        ]);
+        assert!(commits[1].links.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_commit_parsers_record_skipped_commits() -> Result<()> {
+        let mut commits = vec![
+            Commit::new(String::from("1111111"), String::from("chore: bump deps")),
+            Commit::new(String::from("2222222"), String::from("feat: add a thing")),
+        ];
+        let cfg = GitConfig {
+            commit_parsers: vec![
+                CommitParser {
+                    message: Regex::new("^chore").ok(),
+                    skip: Some(true),
+                    ..Default::default()
+                },
+                CommitParser {
+                    message: Regex::new("^feat").ok(),
+                    group: Some(String::from("Features")),
+                    ..Default::default()
+                },
+            ],
+            ..ordered_config(vec![ProcessingStep::CommitParsers])
+        };
+        let mut summary = Summary::default();
+
+        CommitProcessor::new(&cfg, &mut summary).run(&mut commits)?;
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].group.as_deref(), Some("Features"));
+        assert_eq!(
+            summary
+                .by_kind
+                .get(&crate::summary::CommitProcessingErrorKind::Skipped),
+            Some(&1)
+        );
 
         Ok(())
     }
