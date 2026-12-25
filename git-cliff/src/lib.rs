@@ -109,15 +109,14 @@ fn determine_commit_range(
             }
         }
     } else if commit_range.is_none() &&
-        let Some(tag_limit) = config.git.limit_tags.filter(|limit| *limit > 0)
+        let Some(tag_limit) = config.git.limit_tags.filter(|limit| *limit > 0) &&
+        tag_limit < tags.len()
     {
-        let tag_index = tags.len().saturating_sub(tag_limit);
+        // Commit ranges exclude their start, so begin at the tag before the
+        // first release that should be included.
+        let tag_index = tags.len() - tag_limit - 1;
         if let (Some((tag1, _)), Some((tag2, _))) = (tags.get_index(tag_index), tags.last()) {
-            if tag1 == tag2 {
-                commit_range = Some(tag2.to_owned());
-            } else {
-                commit_range = Some(format!("{tag1}..{tag2}"));
-            }
+            commit_range = Some(format!("{tag1}..{tag2}"));
         }
     }
 
@@ -1047,6 +1046,66 @@ mod tests {
     fn workdir_include_pattern_is_none_for_repo_root() -> Result<()> {
         let root = TempDir::with_prefix("git-cliff-")?;
         assert_eq!(None, workdir_include_pattern(root.path(), root.path())?);
+        Ok(())
+    }
+
+    fn repository_with_tags(tags: &[&str]) -> Result<(TempDir, Repository, Vec<String>)> {
+        let dir = TempDir::with_prefix("git-cliff-")?;
+        let git_repo = git2::Repository::init(dir.path())?;
+        let tree_id = {
+            let tree_builder = git_repo.treebuilder(None)?;
+            tree_builder.write()?
+        };
+        let tree = git_repo.find_tree(tree_id)?;
+        let mut parent = None;
+        let mut commit_ids = Vec::new();
+        let mut timestamp = 1_700_000_000;
+        for tag in tags {
+            let signature =
+                git2::Signature::new("Test", "test@example.com", &git2::Time::new(timestamp, 0))?;
+            timestamp += 60;
+            let commit_id = git_repo.commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                &format!("feat: change {}", commit_ids.len() + 1),
+                &tree,
+                &parent.iter().collect::<Vec<_>>(),
+            )?;
+            commit_ids.push(commit_id.to_string());
+            let commit = git_repo.find_commit(commit_id)?;
+            git_repo.tag_lightweight(tag, commit.as_object(), false)?;
+            parent = Some(commit);
+        }
+        let repository = Repository::init(dir.path().to_path_buf())?;
+        Ok((dir, repository, commit_ids))
+    }
+
+    #[test]
+    fn limit_tags_selects_the_latest_n_releases() -> Result<()> {
+        use clap::Parser;
+
+        let (_dir, repository, commit_ids) = repository_with_tags(&["v1", "v2", "v3", "v4"])?;
+        let args = Opt::parse_from(["git-cliff"]);
+        let config = Config::parse_with_style("", None)?;
+        for (limit, start_index) in [
+            (0, None),
+            (1, Some(2)),
+            (2, Some(1)),
+            (3, Some(0)),
+            (4, None),
+            (9, None),
+        ] {
+            let mut config = config.clone();
+            config.git.limit_tags = Some(limit);
+            let expected =
+                start_index.map(|index| format!("{}..{}", commit_ids[index], commit_ids[3]));
+            assert_eq!(
+                expected,
+                determine_commit_range(&args, &config, &repository)?,
+                "limit_tags={limit}"
+            );
+        }
         Ok(())
     }
 }
