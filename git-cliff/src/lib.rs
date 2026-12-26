@@ -45,6 +45,42 @@ pub fn check_new_version() {
     }
 }
 
+/// Returns whether the given tag marks a release, based on the `skip_tags`,
+/// `count_tags` and `ignore_tags` options.
+fn is_release_tag(name: &str, config: &Config) -> bool {
+    // Keep skip tags to drop commits in the later stage.
+    if config
+        .git
+        .skip_tags
+        .as_ref()
+        .is_some_and(|r| r.is_match(name))
+    {
+        return true;
+    }
+
+    let count = config.git.count_tags.as_ref().is_none_or(|r| {
+        let count_tag = r.is_match(name);
+        if count_tag {
+            tracing::debug!("Counting release: {name}");
+        }
+        count_tag
+    });
+
+    let ignore = config.git.ignore_tags.as_ref().is_some_and(|r| {
+        if r.as_str().trim().is_empty() {
+            return false;
+        }
+
+        let ignore_tag = r.is_match(name);
+        if ignore_tag {
+            tracing::debug!("Ignoring release: {name}");
+        }
+        ignore_tag
+    });
+
+    count && !ignore
+}
+
 /// Produces a commit range on the format `BASE..HEAD`, derived from the
 /// command line arguments and repository tags.
 ///
@@ -54,11 +90,18 @@ fn determine_commit_range(
     config: &Config,
     repository: &Repository,
 ) -> Result<Option<String>> {
-    let tags = repository.tags(
+    let mut tags = repository.tags(
         &config.git.tag_pattern,
         args.topo_order,
         args.use_branch_tags,
     )?;
+    // Ignored tags are not release boundaries, so the range must not start or end
+    // at one. The exception is `--current`, which asks for the checked out tag.
+    let current_tag = args.current.then(|| repository.current_tag()).flatten();
+    tags.retain(|_, tag| {
+        current_tag.as_ref().is_some_and(|v| v.name == tag.name) ||
+            is_release_tag(&tag.name, config)
+    });
 
     let mut commit_range = args.range.clone();
     if args.unreleased {
@@ -81,7 +124,7 @@ fn determine_commit_range(
         } else {
             let mut tag_index = tags.len() - 2;
             if args.current {
-                if let Some(current_tag_index) = repository.current_tag().as_ref().and_then(|tag| {
+                if let Some(current_tag_index) = current_tag.as_ref().and_then(|tag| {
                     tags.iter()
                         .enumerate()
                         .find(|(_, (_, v))| v.name == tag.name)
@@ -244,43 +287,10 @@ fn process_repository<'a>(
         args.topo_order,
         args.use_branch_tags,
     )?;
-    let skip_regex = config.git.skip_tags.as_ref();
-    let ignore_regex = config.git.ignore_tags.as_ref();
-    let count_tags = config.git.count_tags.as_ref();
     let recurse_submodules = config.git.recurse_submodules.unwrap_or(false);
     let compute_commit_statistics = args.context || config.uses_commit_statistics()?;
     let compute_commit_short_id = args.context || config.uses_commit_short_id()?;
-    tags.retain(|_, tag| {
-        let name = &tag.name;
-
-        // Keep skip tags to drop commits in the later stage.
-        let skip = skip_regex.is_some_and(|r| r.is_match(name));
-        if skip {
-            return true;
-        }
-
-        let count = count_tags.is_none_or(|r| {
-            let count_tag = r.is_match(name);
-            if count_tag {
-                tracing::debug!("Counting release: {name}");
-            }
-            count_tag
-        });
-
-        let ignore = ignore_regex.is_some_and(|r| {
-            if r.as_str().trim().is_empty() {
-                return false;
-            }
-
-            let ignore_tag = r.is_match(name);
-            if ignore_tag {
-                tracing::debug!("Ignoring release: {name}");
-            }
-            ignore_tag
-        });
-
-        count && !ignore
-    });
+    tags.retain(|_, tag| is_release_tag(&tag.name, config));
 
     if !config.remote.is_any_set() {
         match repository.upstream_remote() {
