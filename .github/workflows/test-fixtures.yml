@@ -35,6 +35,12 @@ jobs:
           - fixtures-name: test-azure-devops-integration-custom-range
             command: v1.0.0..v1.0.1
           - fixtures-name: test-ignore-tags
+          - fixtures-name: test-ignore-tags-latest-arg
+            command: --latest
+          - fixtures-name: test-ignore-tags-unreleased-arg
+            command: --unreleased
+          - fixtures-name: test-ignore-tags-current-arg
+            command: --current
           - fixtures-name: test-invert-ignore-tags
           - fixtures-name: test-topo-order
             command: --latest

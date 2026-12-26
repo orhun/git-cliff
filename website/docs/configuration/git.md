@@ -349,6 +349,8 @@ A regex for ignore processing the matched tags.
 
 While `skip_tags` drop commits from the changelog, `ignore_tags` include ignored commits into the next tag.
 
+Ignored tags are not used as the start of the range for `--latest`, `--current`, `--unreleased` and `limit_tags` either. For example, if `v1.1.0-rc.1` is ignored, `--latest` on `v1.1.0` covers everything since `v1.0.0`.
+
 :::note
 
 Note that if a commit has multiple tags, any matched tag will result in all associated tags being ignored, including those not explicitly matched by the regex. This is because git-cliff processes tags at the commit level rather than individually.
