@@ -567,7 +567,6 @@ impl Repository {
         for name in tag_names
             .iter()
             .flatten()
-            .flatten()
             .filter(|tag_name| pattern.as_ref().is_none_or(|pat| pat.is_match(tag_name)))
             .map(String::from)
         {
@@ -672,12 +671,9 @@ impl Repository {
         for branch in self.inner.branches(Some(BranchType::Local))? {
             let branch = branch?.0;
             if branch.is_head() {
-                let upstream = &self.inner.branch_upstream_remote(&format!(
-                    "refs/heads/{}",
-                    branch.name()?.ok_or_else(|| Error::RepoError(String::from(
-                        "branch name is not valid"
-                    )))?
-                ))?;
+                let upstream = &self
+                    .inner
+                    .branch_upstream_remote(&format!("refs/heads/{}", branch.name()?))?;
                 let upstream_name = upstream.as_str().map_err(|err| {
                     Error::RepoError(format!("name of the upstream remote is not valid: {err}"))
                 })?;
