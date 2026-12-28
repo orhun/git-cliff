@@ -15,7 +15,7 @@ use crate::error::{Error as AppError, Result};
 /// separated by a whitespace.
 //static SHA1_REGEX: Lazy<Regex> = lazy_regex!(r#"^\b([a-f0-9]{40})\b (.*)$"#);
 static SHA1_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\b([a-f0-9]{40})\b (.*)$").expect("valid SHA1 regex"));
+    LazyLock::new(|| Regex::new(r"(?s)^\b([a-f0-9]{40})\b (.*)$").expect("valid SHA1 regex"));
 
 /// Object representing a link
 #[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize)]
@@ -826,6 +826,17 @@ mod test {
             ),
             Commit::from(String::from(
                 "8f55e69eba6e6ce811ace32bd84cc82215673cb6 feat: do something"
+            ))
+        );
+
+        assert_eq!(
+            Commit::new(
+                String::from("8f55e69eba6e6ce811ace32bd84cc82215673cb6"),
+                String::from("feat: do something\n\nBody text.\n\nBREAKING CHANGE: drop something")
+            ),
+            Commit::from(String::from(
+                "8f55e69eba6e6ce811ace32bd84cc82215673cb6 feat: do something\n\nBody \
+                 text.\n\nBREAKING CHANGE: drop something"
             ))
         );
 
