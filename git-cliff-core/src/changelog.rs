@@ -707,13 +707,31 @@ impl<'a> Changelog<'a> {
             let stripped = changelog.replacen(header, "", 1);
             if stripped.len() != changelog.len() {
                 changelog = stripped;
-            } else if self.config.changelog.format {
-                // When formatting is enabled the existing changelog was written
-                // with a formatted header, so the raw configured header no
-                // longer matches. Strip the formatted version instead to avoid
-                // duplicating the header on prepend.
-                let formatted_header = crate::markdown::format_markdown(header)?;
-                changelog = changelog.replacen(&formatted_header, "", 1);
+            } else {
+                let rendered_header = if let Some(header_template) = &self.header_template {
+                    Some(header_template.render(
+                        &Releases {
+                            releases: &self.releases,
+                        },
+                        Some(&self.additional_context),
+                        &self.config.changelog.postprocessors,
+                    )?)
+                } else {
+                    None
+                };
+                let stripped_header = rendered_header.and_then(|rendered_header| {
+                    strip_header_block(&changelog, &format!("{rendered_header}\n"))
+                });
+                if let Some(stripped_header) = stripped_header {
+                    changelog = stripped_header;
+                } else if self.config.changelog.format {
+                    // When formatting is enabled the existing changelog was written
+                    // with a formatted header, so the raw configured header no
+                    // longer matches. Strip the formatted version instead to avoid
+                    // duplicating the header on prepend.
+                    let formatted_header = crate::markdown::format_markdown(header)?;
+                    changelog = changelog.replacen(&formatted_header, "", 1);
+                }
             }
         }
         let mut generated = Vec::new();
@@ -748,6 +766,23 @@ impl<'a> Changelog<'a> {
         writeln!(out, "{output}")?;
         Ok(())
     }
+}
+
+/// Removes a generated header block from the start of an existing changelog,
+/// ignoring CRLF line endings. Returns `None` if the block does not match.
+fn strip_header_block(changelog: &str, header_block: &str) -> Option<String> {
+    let mut rest = changelog;
+    for expected_line in header_block.split_inclusive('\n') {
+        let expected = expected_line.strip_suffix('\n').unwrap_or(expected_line);
+        let line_end = rest.find('\n')?;
+        let existing_line = &rest[..line_end];
+        let existing_line = existing_line.strip_suffix('\r').unwrap_or(existing_line);
+        if existing_line != expected {
+            return None;
+        }
+        rest = &rest[line_end + 1..];
+    }
+    Some(rest.to_owned())
 }
 
 /// Emits a warning when a template references remote-specific variables for a
@@ -2172,6 +2207,90 @@ chore(deps): fix broken deps
         assert_eq!(
             "# Changelog for new\n<!-- custom header boundary -->\n## New Release\n## Old Release",
             str::from_utf8(&out).unwrap_or_default()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn changelog_prepend_strips_header_with_crlf_line_endings() -> Result<()> {
+        let (mut config, releases) = get_test_data();
+        config.changelog.header = Some(String::from("# Changelog\nAll notable changes"));
+        config.changelog.body = String::from("## New Release");
+        config.changelog.footer = None;
+        config.changelog.postprocessors = Vec::new();
+
+        let existing_changelog = Changelog::build(vec![releases[0].clone()], config.clone())?;
+        let mut existing = Vec::new();
+        existing_changelog.generate(&mut existing)?;
+        let existing = str::from_utf8(&existing)?.replace('\n', "\r\n");
+
+        let changelog = Changelog::build(vec![releases[0].clone()], config)?;
+        let mut out = Vec::new();
+        changelog.prepend(existing, &mut out)?;
+        let out = str::from_utf8(&out).unwrap_or_default();
+
+        assert_eq!(
+            1,
+            out.matches("# Changelog").count(),
+            "header should not be duplicated on prepend:\n{out}"
+        );
+        assert_eq!(2, out.matches("## New Release").count());
+
+        Ok(())
+    }
+
+    #[test]
+    fn changelog_prepend_strips_trimmed_header() -> Result<()> {
+        let (mut config, releases) = get_test_data();
+        config.changelog.header = Some(String::from("# Changelog  \nAll notable changes\n"));
+        config.changelog.body = String::from("## New Release");
+        config.changelog.footer = None;
+        config.changelog.postprocessors = Vec::new();
+
+        let existing_changelog = Changelog::build(vec![releases[0].clone()], config.clone())?;
+        let mut existing = Vec::new();
+        existing_changelog.generate(&mut existing)?;
+
+        let changelog = Changelog::build(vec![releases[0].clone()], config)?;
+        let mut out = Vec::new();
+        changelog.prepend(str::from_utf8(&existing)?.to_owned(), &mut out)?;
+        let out = str::from_utf8(&out).unwrap_or_default();
+
+        assert_eq!(
+            1,
+            out.matches("# Changelog").count(),
+            "header should not be duplicated on prepend:\n{out}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn changelog_prepend_strips_postprocessed_header() -> Result<()> {
+        let (mut config, releases) = get_test_data();
+        config.changelog.header = Some(String::from("# Changelog\nAll notable changes"));
+        config.changelog.body = String::from("## New Release");
+        config.changelog.footer = None;
+        config.changelog.postprocessors = vec![TextProcessor {
+            pattern: Regex::new("Changelog").expect("failed to compile regex"),
+            replace: Some(String::from("Changes")),
+            replace_command: None,
+        }];
+
+        let existing_changelog = Changelog::build(vec![releases[0].clone()], config.clone())?;
+        let mut existing = Vec::new();
+        existing_changelog.generate(&mut existing)?;
+
+        let changelog = Changelog::build(vec![releases[0].clone()], config)?;
+        let mut out = Vec::new();
+        changelog.prepend(str::from_utf8(&existing)?.to_owned(), &mut out)?;
+        let out = str::from_utf8(&out).unwrap_or_default();
+
+        assert_eq!(
+            1,
+            out.matches("# Changes").count(),
+            "header should not be duplicated on prepend:\n{out}"
         );
 
         Ok(())
