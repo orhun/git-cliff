@@ -402,8 +402,14 @@ impl Repository {
     /// If the cache is not found, it calculates the changed files and adds them
     /// to the cache via [`Self::commit_changed_files_no_cache`].
     fn commit_changed_files(&self, commit: &Commit) -> Vec<PathBuf> {
-        // Cache key is generated from the repository path and commit id
-        let cache_key = format!("commit_id:{}", commit.id());
+        // Cache key is generated from the repository path and commit id.
+        // Root commits use a versioned key to ignore entries cached before the
+        // initial-commit path formatting fix.
+        let cache_key = if commit.parent_count() == 0 {
+            format!("commit_id:v2:{}", commit.id())
+        } else {
+            format!("commit_id:{}", commit.id())
+        };
 
         // Check the cache first.
         {
@@ -474,10 +480,10 @@ impl Repository {
                         return 0;
                     }
                     let name = entry.name().expect("failed to get entry name");
-                    let entry_path = if dir == "," {
+                    let entry_path = if dir.is_empty() {
                         name.to_string()
                     } else {
-                        format!("{dir}/{name}")
+                        format!("{}/{name}", dir.trim_end_matches('/'))
                     };
                     changed_files.push(entry_path.into());
                     0
@@ -1462,5 +1468,105 @@ mod test {
             );
             assert!(!retain, "empty commit, include: **");
         }
+    }
+
+    #[test]
+    fn test_initial_commit_changed_files_paths() {
+        let (repo, _temp_dir) = create_temp_repo();
+        let first_commit = create_commit_with_files(&repo, vec![
+            ("initial.txt", "initial content"),
+            ("dir/initial.txt", "nested content"),
+            ("dir/subdir/nested.txt", "deep content"),
+        ]);
+
+        let mut files: Vec<String> = repo
+            .commit_changed_files_no_cache(&first_commit)
+            .into_iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        files.sort();
+        assert_eq!(files, vec![
+            "dir/initial.txt",
+            "dir/subdir/nested.txt",
+            "initial.txt",
+        ]);
+
+        let new_pattern = |input: &str| {
+            Repository::normalize_pattern(Pattern::new(input).expect("valid pattern"))
+        };
+        assert!(
+            repo.should_retain_commit(
+                &first_commit,
+                Some(vec![new_pattern("initial.txt")]).as_ref(),
+                None,
+            ),
+            "include: initial.txt on initial commit"
+        );
+        assert!(
+            repo.should_retain_commit(
+                &first_commit,
+                Some(vec![new_pattern("dir/initial.txt")]).as_ref(),
+                None,
+            ),
+            "include: dir/initial.txt on initial commit"
+        );
+        assert!(
+            !repo.should_retain_commit(
+                &first_commit,
+                None,
+                Some(vec![
+                    new_pattern("initial.txt"),
+                    new_pattern("dir/initial.txt"),
+                    new_pattern("dir/subdir/nested.txt"),
+                ])
+                .as_ref(),
+            ),
+            "exclude all exact paths on initial commit"
+        );
+    }
+
+    #[test]
+    fn test_initial_commit_ignores_stale_cache_entry() {
+        let (repo, _temp_dir) = create_temp_repo();
+        let first_commit = create_commit_with_files(&repo, vec![
+            ("initial.txt", "initial content"),
+            ("dir/initial.txt", "nested content"),
+        ]);
+
+        // Seed the legacy cache key with the old malformed paths.
+        let legacy_key = format!("commit_id:{}", first_commit.id());
+        let stale_paths = vec![
+            PathBuf::from("/initial.txt"),
+            PathBuf::from("dir//initial.txt"),
+        ];
+        let encoded =
+            bincode::encode_to_vec(&stale_paths, bincode::config::standard()).expect("encode");
+        cacache::write_sync_with_algo(
+            cacache::Algorithm::Xxh3,
+            &repo.changed_files_cache_path,
+            legacy_key,
+            encoded,
+        )
+        .expect("write stale cache entry");
+
+        let new_pattern = |input: &str| {
+            Repository::normalize_pattern(Pattern::new(input).expect("valid pattern"))
+        };
+        assert!(
+            repo.should_retain_commit(
+                &first_commit,
+                Some(vec![new_pattern("initial.txt")]).as_ref(),
+                None,
+            ),
+            "stale cache entry must not break initial commit include filter"
+        );
+        assert!(
+            repo.should_retain_commit(
+                &first_commit,
+                Some(vec![new_pattern("dir/initial.txt")]).as_ref(),
+                None,
+            ),
+            "stale cache entry must not break nested initial commit include filter"
+        );
     }
 }
