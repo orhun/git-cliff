@@ -306,6 +306,7 @@ impl Repository {
             tracing::trace!("Release commit range for submodules: {range:?}");
             delta.new_file().path().and_then(Path::to_str).zip(range)
         });
+        let workdir = self.inner.workdir();
         // iterate through all path diffs and find corresponding submodule if
         // possible
         let submodule_range = before_and_after_deltas.filter_map(|(path, range)| {
@@ -313,11 +314,14 @@ impl Repository {
             // libgit2 recommends using `git_submodule_open`, whereas `git_repository_discover` is
             // used here. Since it seems to be working fine for now, we don't think we
             // should change this. Just leaving this message as a reminder.
-            let repository = self
-                .inner
-                .find_submodule(path)
-                .ok()
-                .and_then(|submodule| Self::discover(submodule.path().into()).ok());
+            let repository = self.inner.find_submodule(path).ok().and_then(|submodule| {
+                let relative_path = submodule.path().to_path_buf();
+                let open_path =
+                    workdir.map_or_else(|| relative_path.clone(), |dir| dir.join(&relative_path));
+                let mut repository = Self::discover(open_path).ok()?;
+                repository.path = relative_path;
+                Some(repository)
+            });
             repository.map(|repository| SubmoduleRange { repository, range })
         });
         Ok(submodule_range.collect())
@@ -1462,5 +1466,62 @@ mod test {
             );
             assert!(!retain, "empty commit, include: **");
         }
+    }
+
+    #[test]
+    fn submodules_range_outside_repo_root() {
+        let (sub_repo, _sub_temp_dir) = create_temp_repo();
+        let sub_commit = create_empty_commit(&sub_repo);
+
+        let (repo, _temp_dir) = create_temp_repo();
+        let first_commit = create_empty_commit(&repo);
+
+        let sub_url = sub_repo.path.to_str().expect("valid utf-8 path");
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                sub_url,
+                "sub",
+            ])
+            .current_dir(&repo.path)
+            .output()
+            .expect("failed to execute git submodule add");
+        assert!(
+            output.status.success(),
+            "git submodule add failed: {output:?}"
+        );
+
+        let output = Command::new("git")
+            .args(["commit", "--no-gpg-sign", "-m", "feat: add submodule"])
+            .current_dir(&repo.path)
+            .output()
+            .expect("failed to execute git commit");
+        assert!(output.status.success(), "git commit failed: {output:?}");
+
+        let last_commit = repo
+            .inner
+            .head()
+            .and_then(|head| head.peel_to_commit())
+            .expect("failed to get the last commit");
+
+        let ranges = repo
+            .submodules_range(Some(&first_commit), &last_commit)
+            .expect("failed to get submodule ranges");
+        assert_eq!(ranges.len(), 1, "expected submodule range to be found");
+        assert_eq!(
+            ranges[0].repository.path(),
+            Path::new("sub"),
+            "submodule repository path should remain relative to the parent repo"
+        );
+
+        let commits = ranges[0]
+            .repository
+            .commits(Some(&ranges[0].range), None, None, false)
+            .expect("failed to get submodule commits");
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].id(), sub_commit.id());
     }
 }
