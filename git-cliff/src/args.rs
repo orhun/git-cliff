@@ -111,6 +111,9 @@ pub struct Opt {
     /// Sets the URL for the configuration file.
     #[arg(long, env = "GIT_CLIFF_CONFIG_URL", value_name = "URL", hide = !cfg!(feature = "remote"))]
     pub config_url: Option<Url>,
+    /// Selects a named changelog style from the configuration.
+    #[arg(long, value_name = "NAME")]
+    pub style: Option<String>,
     /// Sets the working directory.
     #[arg(
 	    short,

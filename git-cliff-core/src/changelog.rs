@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
-use crate::error::Result;
+use crate::error::{Error as AppError, Result};
 use crate::process::CommitProcessor;
 use crate::release::{Release, Releases};
 #[cfg(feature = "azure_devops")]
@@ -117,6 +118,7 @@ impl<'a> Changelog<'a> {
     fn process_commits(&mut self) -> Result<()> {
         crate::set_progress_message!("Processing commits for the changelog");
         tracing::debug!("Processing the commits");
+        self.expand_commit_parser_shas()?;
 
         let mut summary = Summary::default();
         for release in &mut self.releases {
@@ -147,6 +149,43 @@ impl<'a> Changelog<'a> {
         Ok(())
     }
 
+    /// Expands abbreviated SHAs (at least 4 characters) in the commit parsers
+    /// to the full SHA of the matching commit. Like git, this fails if an
+    /// abbreviated SHA matches more than one commit.
+    fn expand_commit_parser_shas(&mut self) -> Result<()> {
+        let ids = self
+            .releases
+            .iter()
+            .flat_map(|release| {
+                release
+                    .commits
+                    .iter()
+                    .chain(release.submodule_commits.values().flatten())
+            })
+            .map(|commit| commit.id.as_str())
+            .collect::<HashSet<_>>();
+        for parser in &mut self.config.git.commit_parsers {
+            let Some(sha) = parser.sha.as_mut() else {
+                continue;
+            };
+            let prefix = sha.to_lowercase();
+            if prefix.len() < 4 || ids.contains(prefix.as_str()) {
+                continue;
+            }
+            let mut matches = ids.iter().filter(|id| id.starts_with(&prefix));
+            if let Some(id) = matches.next() {
+                if matches.next().is_some() {
+                    let count = 2 + matches.count();
+                    return Err(AppError::ChangelogError(format!(
+                        "commit parser SHA `{sha}` is ambiguous, it matches {count} commits"
+                    )));
+                }
+                *sha = (*id).to_string();
+            }
+        }
+        Ok(())
+    }
+
     /// Processes the releases and filters them out based on the configuration.
     #[cfg_attr(
         feature = "tracing",
@@ -166,12 +205,12 @@ impl<'a> Changelog<'a> {
             .into_iter()
             .rev()
             .filter(|release| {
-                if let Some(version) = &release.version {
-                    if skip_regex.is_some_and(|r| r.is_match(version)) {
-                        skipped_tags.push(version.clone());
-                        tracing::debug!("Skipping release: {version}");
-                        return false;
-                    }
+                if let Some(version) = &release.version &&
+                    skip_regex.is_some_and(|r| r.is_match(version))
+                {
+                    skipped_tags.push(version.clone());
+                    tracing::debug!("Skipping release: {version}");
+                    return false;
                 }
                 if release.commits.is_empty() {
                     if let Some(version) = release.version.clone() {
@@ -564,23 +603,23 @@ impl<'a> Changelog<'a> {
     #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     pub fn bump_version(&mut self) -> Result<Option<String>> {
         crate::set_progress_message!("Bumping the version for unreleased changes");
-        if let Some(ref mut last_release) = self.releases.iter_mut().next() {
-            if last_release.version.is_none() {
-                let next = last_release.calculate_next_version_from_commits(
-                    &self.config.bump,
-                    self.config.git.conventional_commits,
-                )?;
-                tracing::debug!("Bumping the version to {}", next.version);
-                last_release.bump_type = next.bump_type;
-                last_release.version = Some(next.version.clone());
-                last_release.timestamp = Some(
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)?
-                        .as_secs()
-                        .try_into()?,
-                );
-                return Ok(Some(next.version));
-            }
+        if let Some(last_release) = self.releases.first_mut() &&
+            last_release.version.is_none()
+        {
+            let next = last_release.calculate_next_version_from_commits(
+                &self.config.bump,
+                self.config.git.conventional_commits,
+            )?;
+            tracing::debug!("Bumping the version to {}", next.version);
+            last_release.bump_type = next.bump_type;
+            last_release.version = Some(next.version.clone());
+            last_release.timestamp = Some(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)?
+                    .as_secs()
+                    .try_into()?,
+            );
+            return Ok(Some(next.version));
         }
         Ok(None)
     }
@@ -590,66 +629,103 @@ impl<'a> Changelog<'a> {
     pub fn generate<W: Write + ?Sized>(&self, out: &mut W) -> Result<()> {
         crate::set_progress_message!("Generating and writing the changelog");
         tracing::debug!("Generating changelog");
-        let postprocessors = self.config.changelog.postprocessors.clone();
-        let releases_for_changelog: Vec<_> =
-            self.releases.iter().map(Release::for_changelog).collect();
 
-        if let Some(header_template) = &self.header_template {
-            let write_result = writeln!(
-                out,
-                "{}",
-                header_template.render(
-                    &Releases {
-                        releases: &releases_for_changelog,
-                    },
-                    Some(&self.additional_context),
-                    &postprocessors,
-                )?
-            );
-            if let Err(e) = write_result {
-                if e.kind() != std::io::ErrorKind::BrokenPipe {
-                    return Err(e.into());
-                }
-            }
+        let mut output = self.render()?;
+        if self.config.changelog.format {
+            output = crate::markdown::format_markdown(&output)?;
         }
 
-        for release in &releases_for_changelog {
-            let write_result = write!(
-                out,
-                "{}",
-                self.body_template.render(
-                    release,
-                    Some(&self.additional_context),
-                    &postprocessors
-                )?
-            );
-            if let Err(e) = write_result {
-                if e.kind() != std::io::ErrorKind::BrokenPipe {
-                    return Err(e.into());
-                }
-            }
-        }
-
-        if let Some(footer_template) = &self.footer_template {
-            let write_result = writeln!(
-                out,
-                "{}",
-                footer_template.render(
-                    &Releases {
-                        releases: &releases_for_changelog,
-                    },
-                    Some(&self.additional_context),
-                    &postprocessors,
-                )?
-            );
-            if let Err(e) = write_result {
-                if e.kind() != std::io::ErrorKind::BrokenPipe {
-                    return Err(e.into());
-                }
-            }
+        let write_result = write!(out, "{output}");
+        if let Err(e) = write_result &&
+            e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(e.into());
         }
 
         Ok(())
+    }
+
+    /// Renders the changelog (header + releases + footer) into a string.
+    ///
+    /// With `format` disabled this produces byte-for-byte the same output that
+    /// used to be written directly to the writer.
+    fn render(&self) -> Result<String> {
+        let postprocessors = self.config.changelog.postprocessors.clone();
+        let mut output = String::new();
+
+        // Keep the originals for version calculations, statistics and --context.
+        // Borrow the release list unless a parser actually hid a commit.
+        let mut releases = Cow::Borrowed(&self.releases);
+        let affected: HashMap<_, _> = self
+            .releases
+            .iter()
+            .filter(|release| {
+                release
+                    .commits
+                    .iter()
+                    .chain(release.submodule_commits.values().flatten())
+                    .any(|commit| commit.include_in_changelog == Some(false))
+            })
+            .map(|release| ((&release.repository, &release.version), release))
+            .collect();
+        if !affected.is_empty() {
+            let visible =
+                |commit: &crate::commit::Commit| commit.include_in_changelog.unwrap_or(true);
+            for release in releases.to_mut() {
+                release.retain_commits(visible);
+                // The CLI snapshots the previous release before parsing. Reuse
+                // its parsed lists because split lines can share a commit ID.
+                if let Some(previous) = &mut release.previous {
+                    if previous.version.is_some() &&
+                        let Some(parsed) =
+                            affected.get(&(&previous.repository, &previous.version))
+                    {
+                        previous.commits.clone_from(&parsed.commits);
+                        previous
+                            .submodule_commits
+                            .clone_from(&parsed.submodule_commits);
+                    }
+                    previous.retain_commits(visible);
+                }
+            }
+        }
+
+        if let Some(header_template) = &self.header_template {
+            output.push_str(&header_template.render(
+                &Releases {
+                    releases: &releases,
+                },
+                Some(&self.additional_context),
+                &postprocessors,
+            )?);
+            output.push('\n');
+            let header_marker = &self.config.changelog.header_marker;
+            if !header_template.variables.is_empty() && !header_marker.is_empty() {
+                output.push_str(header_marker);
+                output.push('\n');
+            }
+        }
+
+        for release in releases.iter() {
+            output.push_str(&self.body_template.render(
+                &release,
+                Some(&self.additional_context),
+                &postprocessors,
+            )?);
+        }
+
+        if let Some(footer_template) = &self.footer_template {
+            output.push_str(&footer_template.render(
+                &Releases {
+                    releases: &releases,
+                },
+                Some(&self.additional_context),
+                &postprocessors,
+            )?);
+            output.push('\n');
+        }
+
+        Ok(output)
     }
 
     /// Generates a changelog and prepends it to the given changelog.
@@ -657,8 +733,26 @@ impl<'a> Changelog<'a> {
     pub fn prepend<W: Write + ?Sized>(&self, mut changelog: String, out: &mut W) -> Result<()> {
         crate::set_progress_message!("Generating and prepending the changelog");
         tracing::debug!("Generating changelog and prepending");
-        if let Some(header) = &self.config.changelog.header {
-            changelog = changelog.replacen(header, "", 1);
+        let header_marker = &self.config.changelog.header_marker;
+        let marker_index = if header_marker.is_empty() {
+            None
+        } else {
+            changelog.find(header_marker)
+        };
+        if let Some(marker_index) = marker_index {
+            changelog.replace_range(..marker_index + header_marker.len(), "");
+        } else if let Some(header) = &self.config.changelog.header {
+            let stripped = changelog.replacen(header, "", 1);
+            if stripped.len() != changelog.len() {
+                changelog = stripped;
+            } else if self.config.changelog.format {
+                // When formatting is enabled the existing changelog was written
+                // with a formatted header, so the raw configured header no
+                // longer matches. Strip the formatted version instead to avoid
+                // duplicating the header on prepend.
+                let formatted_header = crate::markdown::format_markdown(header)?;
+                changelog = changelog.replacen(&formatted_header, "", 1);
+            }
         }
         let mut generated = Vec::new();
         self.generate(&mut generated)?;
@@ -775,14 +869,66 @@ mod test {
     use super::*;
     use crate::commit::{Commit, Signature};
     use crate::config::{
-        Bump, ChangelogConfig, CommitParser, CommitSkip, CommitSkipTarget, GitConfig, LinkParser,
-        Remote, RemoteConfig, TextProcessor,
+        Bump, ChangelogConfig, CommitParser, CommitSkip, GitConfig, LinkParser, Remote,
+        RemoteConfig, TextProcessor,
     };
+    use crate::embed::BuiltinConfig;
+
+    #[test]
+    fn keepachangelog_footers_handle_missing_previous_release() -> Result<()> {
+        for name in [
+            "keepachangelog",
+            "github-keepachangelog",
+            "gitlab-keepachangelog",
+            "azure-devops-keepachangelog",
+        ] {
+            let config: toml::Value =
+                toml::from_str(&BuiltinConfig::get_config(name.to_string())?)?;
+            let footer = config
+                .get("changelog")
+                .and_then(|changelog| changelog.get("footer"))
+                .and_then(toml::Value::as_str)
+                .expect("built-in Keep a Changelog template must have a footer");
+            let footer_template = Template::new("footer", footer.to_string(), true)?;
+            let releases = vec![
+                Release {
+                    version: None,
+                    previous: None,
+                    ..Default::default()
+                },
+                Release {
+                    version: Some(String::from("v2.0.0")),
+                    previous: Some(Box::new(Release {
+                        version: Some(String::from("v1.0.0")),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            ];
+            let additional_context = HashMap::from([(
+                String::from("remote"),
+                serde_json::to_value(RemoteConfig::default())?,
+            )]);
+            let rendered = footer_template.render(
+                &Releases {
+                    releases: &releases,
+                },
+                Some(&additional_context),
+                &[],
+            )?;
+            assert!(
+                rendered.contains("v1.0.0") && rendered.contains("v2.0.0"),
+                "{name} did not render the valid comparison link:\n{rendered}"
+            );
+        }
+        Ok(())
+    }
 
     fn get_test_data() -> (Config, Vec<Release<'static>>) {
         let config = Config {
             changelog: ChangelogConfig {
                 header: Some(String::from("# Changelog")),
+                header_marker: String::from("<!-- git-cliff: end of header -->"),
                 body: String::from(
                     r#"{% if version %}
 				## Release [{{ version }}] - {{ timestamp | date(format="%Y-%m-%d") }} - ({{ repository }})
@@ -819,6 +965,7 @@ mod test {
                     replace_command: None,
                 }],
                 render_always: false,
+                format: false,
                 output: None,
             },
             git: GitConfig {
@@ -842,6 +989,7 @@ mod test {
                         default_scope: None,
                         scope: None,
                         skip: None,
+                        r#continue: None,
                         field: None,
                         pattern: None,
                     },
@@ -854,6 +1002,7 @@ mod test {
                         default_scope: None,
                         scope: None,
                         skip: Some(CommitSkip::Flag(true)),
+                        r#continue: None,
                         field: None,
                         pattern: None,
                     },
@@ -866,6 +1015,7 @@ mod test {
                         default_scope: None,
                         scope: None,
                         skip: Some(CommitSkip::Flag(true)),
+                        r#continue: None,
                         field: None,
                         pattern: None,
                     },
@@ -878,6 +1028,7 @@ mod test {
                         default_scope: None,
                         scope: None,
                         skip: Some(CommitSkip::Flag(true)),
+                        r#continue: None,
                         field: None,
                         pattern: None,
                     },
@@ -890,6 +1041,7 @@ mod test {
                         default_scope: Some(String::from("other")),
                         scope: None,
                         skip: None,
+                        r#continue: None,
                         field: None,
                         pattern: None,
                     },
@@ -902,6 +1054,7 @@ mod test {
                         default_scope: None,
                         scope: None,
                         skip: None,
+                        r#continue: None,
                         field: None,
                         pattern: None,
                     },
@@ -914,6 +1067,7 @@ mod test {
                         default_scope: None,
                         scope: Some(String::from("documentation")),
                         skip: None,
+                        r#continue: None,
                         field: None,
                         pattern: None,
                     },
@@ -926,6 +1080,7 @@ mod test {
                         default_scope: None,
                         scope: Some(String::from("documentation")),
                         skip: None,
+                        r#continue: None,
                         field: None,
                         pattern: None,
                     },
@@ -938,6 +1093,7 @@ mod test {
                         default_scope: None,
                         scope: None,
                         skip: None,
+                        r#continue: None,
                         field: None,
                         pattern: None,
                     },
@@ -950,6 +1106,7 @@ mod test {
                         default_scope: None,
                         scope: Some(String::from("footer")),
                         skip: None,
+                        r#continue: None,
                         field: None,
                         pattern: None,
                     },
@@ -962,6 +1119,7 @@ mod test {
                         default_scope: Some(String::from("other")),
                         scope: None,
                         skip: None,
+                        r#continue: None,
                         field: None,
                         pattern: None,
                     },
@@ -1351,6 +1509,75 @@ mod test {
         (config, releases)
     }
 
+    fn sha_parser(sha: &str, group: &str) -> CommitParser {
+        CommitParser {
+            sha: Some(String::from(sha)),
+            group: Some(String::from(group)),
+            ..Default::default()
+        }
+    }
+
+    fn sha_test_release() -> Release<'static> {
+        Release {
+            version: Some(String::from("v1.0.0")),
+            commits: ["abc1234def", "abc1299", "fff0000"]
+                .into_iter()
+                .map(|id| Commit::new(String::from(id), String::from("feat: add feature")))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn changelog_resolves_abbreviated_commit_parser_shas() -> Result<()> {
+        let (mut config, _) = get_test_data();
+        config.git.commit_parsers = vec![
+            sha_parser("ABC123", "Abbreviated"),
+            sha_parser("fff0000", "Full"),
+            sha_parser("abc", "Too short"),
+            sha_parser("dead", "No match"),
+        ];
+        let changelog = Changelog::new(vec![sha_test_release()], config, None)?;
+        let shas = changelog
+            .config
+            .git
+            .commit_parsers
+            .iter()
+            .map(|parser| parser.sha.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(shas, vec![
+            Some("abc1234def"),
+            Some("fff0000"),
+            Some("abc"),
+            Some("dead")
+        ]);
+        let group_of = |id: &str| {
+            changelog.releases[0]
+                .commits
+                .iter()
+                .find(|commit| commit.id == id)
+                .and_then(|commit| commit.group.clone())
+        };
+        assert_eq!(group_of("abc1234def").as_deref(), Some("Abbreviated"));
+        assert_eq!(group_of("fff0000").as_deref(), Some("Full"));
+        Ok(())
+    }
+
+    #[test]
+    fn changelog_rejects_ambiguous_commit_parser_sha() {
+        let (mut config, _) = get_test_data();
+        config.git.commit_parsers = vec![sha_parser("abc12", "Ambiguous")];
+        let Err(error) = Changelog::new(vec![sha_test_release()], config, None) else {
+            panic!("ambiguous SHA must be rejected");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("`abc12` is ambiguous, it matches 2 commits"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn changelog_generator() -> Result<()> {
         let (config, releases) = get_test_data();
@@ -1450,122 +1677,107 @@ mod test {
     }
 
     #[test]
-    fn changelog_generator_skip_changelog_omits_docs_but_bumps() -> Result<()> {
-        let (mut config, _) = get_test_data();
-        config.git.filter_commits = true;
-        config.git.filter_unconventional = true;
-        config.git.commit_parsers = vec![
-            CommitParser {
-                message: Regex::new("^feat").ok(),
-                group: Some(String::from("Features")),
-                ..Default::default()
-            },
-            CommitParser {
-                message: Regex::new("^docs").ok(),
-                skip: Some(CommitSkip::Target(CommitSkipTarget::Changelog)),
-                ..Default::default()
-            },
+    fn skip_changelog_and_bump_independently() -> Result<()> {
+        use std::str::FromStr;
+        let mut config = Config::from_str(
+            r#"
+            [git]
+            filter_commits = true
+            fail_on_unmatched_commit = true
+            commit_parsers = [
+                { message = "^docs", skip = "changelog" },
+                { message = "^feat", skip = "bump" },
+                { message = "^revert", skip = true },
+            ]
+            "#,
+        )?;
+        config.changelog.trim = false;
+        let counts = "{% for r in releases %}{{ r.commits | length }} main, {{ \
+                      r.submodule_commits.sub | length }} sub{% endfor %}";
+        config.changelog.header = Some(format!("header: {counts}"));
+        config.changelog.footer = Some(format!("footer: {counts}"));
+        config.changelog.header_marker.clear();
+        config.changelog.body =
+            String::from("{{ commits.0.id }} {{ submodule_commits.sub.0.id }}\n");
+        let commits = vec![
+            Commit::new(String::from("aaa1111"), String::from("docs: maintenance")),
+            Commit::new(String::from("bbb2222"), String::from("feat: visible")),
+            Commit::new(String::from("ccc3333"), String::from("revert: dropped")),
         ];
-        config.changelog.header = Some(String::from(
-            "{% for release in releases %}{% for commit in release.commits %}H-{{ commit.message \
-             }}\n{% endfor %}{% for submodule_path, commits in release.submodule_commits %}{% for \
-             commit in commits %}HS-{{ commit.message }}\n{% endfor %}{% endfor %}{% endfor %}",
-        ));
-        config.changelog.body = String::from(
-            "{% if version %}## {{ version }}\n{% endif %}{% for commit in commits %}- {{ \
-             commit.message }}\n{% endfor %}{% for submodule_path, commits in submodule_commits \
-             %}{% for commit in commits %}S-{{ commit.message }}\n{% endfor %}{% endfor %}",
-        );
-        config.changelog.footer = Some(String::from(
-            "{% for release in releases %}{% for commit in release.commits %}F-{{ commit.message \
-             }}\n{% endfor %}{% for submodule_path, commits in release.submodule_commits %}{% for \
-             commit in commits %}FS-{{ commit.message }}\n{% endfor %}{% endfor %}{% endfor %}",
-        ));
-
-        let releases = vec![Release {
-            version: None,
-            commits: vec![
-                Commit::new(String::from("aaa111"), String::from("feat: shiny widget")),
-                Commit::new(String::from("bbb222"), String::from("docs: readme only")),
-            ],
-            submodule_commits: HashMap::from([(String::from("sub"), vec![
-                Commit::new(
-                    String::from("ccc333"),
-                    String::from("docs: submodule notes"),
-                ),
-                Commit::new(
-                    String::from("ddd444"),
-                    String::from("feat: submodule widget"),
-                ),
-            ])]),
+        let release = Release {
+            submodule_commits: HashMap::from([(String::from("sub"), commits.clone())]),
+            commits,
             previous: Some(Box::new(Release {
                 version: Some(String::from("1.0.0")),
                 ..Default::default()
             })),
-            repository: Some(String::from("/root/repo")),
             ..Default::default()
-        }];
+        };
 
-        let mut changelog = Changelog::new(releases, config, None)?;
-        changelog.bump_version()?;
-        assert_eq!(changelog.releases[0].version.as_deref(), Some("1.1.0"));
-        assert!(
-            changelog.releases[0]
-                .commits
-                .iter()
-                .any(|commit| commit.raw_message().contains("docs: readme only")),
-            "skip = \"changelog\" must keep the docs commit on the live release for bump"
-        );
-        assert_eq!(changelog.releases[0].commits.len(), 2);
-        assert_eq!(
-            changelog.releases[0]
-                .submodule_commits
-                .get("sub")
-                .map(Vec::len),
-            Some(2)
-        );
-
-        let mut out = Vec::new();
-        changelog.generate(&mut out)?;
-        let rendered = str::from_utf8(&out).unwrap_or_default();
-        assert!(rendered.contains("## 1.1.0"), "{rendered}");
-        assert!(rendered.contains("- shiny widget"), "{rendered}");
-        assert!(rendered.contains("H-shiny widget"), "{rendered}");
-        assert!(rendered.contains("F-shiny widget"), "{rendered}");
-        assert!(rendered.contains("S-submodule widget"), "{rendered}");
-        assert!(rendered.contains("HS-submodule widget"), "{rendered}");
-        assert!(rendered.contains("FS-submodule widget"), "{rendered}");
-        assert!(
-            !rendered.contains("readme only"),
-            "docs commit leaked into changelog output:\n{rendered}"
-        );
-        assert!(
-            !rendered.contains("submodule notes"),
-            "docs submodule commit leaked into changelog output:\n{rendered}"
-        );
-
+        let mut changelog = Changelog::new(vec![release], config, None)?;
         let mut context = Vec::new();
         changelog.write_context(&mut context)?;
-        let context_json = str::from_utf8(&context).unwrap_or_default();
-        assert!(
-            context_json.contains("readme only"),
-            "docs commit must remain in --context so bump can still see it:\n{context_json}"
-        );
-        assert!(
-            context_json.contains("\"include_in_changelog\":false"),
-            "context must serialize skip = \"changelog\":\n{context_json}"
-        );
-
-        let changelog_from_context =
+        let mut restored =
             Changelog::from_context(&mut context.as_slice(), changelog.config.clone())?;
-        let mut out_from_context = Vec::new();
-        changelog_from_context.generate(&mut out_from_context)?;
-        let rendered_from_context = str::from_utf8(&out_from_context).unwrap_or_default();
-        assert!(
-            !rendered_from_context.contains("readme only"),
-            "--from-context dropped the skip = \"changelog\" split:\n{rendered_from_context}"
-        );
+        for log in [&mut changelog, &mut restored] {
+            assert_eq!(log.bump_version()?.as_deref(), Some("1.0.1"));
+            assert_eq!(
+                log.render()?,
+                "header: 1 main, 1 sub\nbbb2222 bbb2222\nfooter: 1 main, 1 sub\n"
+            );
+            assert_eq!(log.releases[0].commits.len(), 2);
+            assert_eq!(log.releases[0].submodule_commits["sub"].len(), 2);
+            assert_eq!(
+                log.releases[0]
+                    .statistics
+                    .as_ref()
+                    .expect("statistics")
+                    .commit_count,
+                2
+            );
+        }
+        Ok(())
+    }
 
+    #[test]
+    fn skip_changelog_keeps_visible_lines_in_previous() -> Result<()> {
+        use crate::config::ProcessingStep;
+        let (mut config, _) = get_test_data();
+        config.changelog.header = None;
+        config.changelog.footer = None;
+        config.changelog.body = String::from(
+            "{% if previous %}{% for c in previous.commits %}{{ c.message }}{% endfor %}{% endif \
+             %}",
+        );
+        config.git.split_commits = true;
+        config.git.processing_order = Some(vec![
+            ProcessingStep::SplitCommits,
+            ProcessingStep::ConventionalCommits,
+            ProcessingStep::CommitParsers,
+        ]);
+        config.git.commit_parsers = vec![CommitParser {
+            message: Regex::new("^docs").ok(),
+            skip: Some(CommitSkip::Changelog),
+            ..Default::default()
+        }];
+        let previous = Release {
+            version: Some(String::from("1.0.0")),
+            commits: vec![
+                Commit::new(
+                    String::from("aaa1111"),
+                    String::from("docs: hidden\nfeat: visible"),
+                ),
+                Commit::new(String::from("bbb2222"), String::from("docs: also hidden")),
+            ],
+            ..Default::default()
+        };
+        let current = Release {
+            commits: vec![Commit::from(String::from("fix: current"))],
+            previous: Some(Box::new(previous.clone())),
+            ..Default::default()
+        };
+        let changelog = Changelog::new(vec![previous, current], config, None)?;
+        assert_eq!(changelog.render()?, "visible");
         Ok(())
     }
 
@@ -1599,6 +1811,36 @@ mod test {
             .replace("			", ""),
             str::from_utf8(&out).unwrap_or_default()
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn changelog_generator_format() -> Result<()> {
+        let (config, releases) = get_test_data();
+
+        // Formatting disabled: the output is exactly what the templates render.
+        let plain = {
+            let changelog = Changelog::new(releases.clone(), config.clone(), None)?;
+            let mut out = Vec::new();
+            changelog.generate(&mut out)?;
+            String::from_utf8(out).expect("output should be valid utf-8")
+        };
+
+        // Formatting enabled: the output is the rendered changelog run through
+        // the Markdown formatter.
+        let mut formatted_config = config;
+        formatted_config.changelog.format = true;
+        let formatted = {
+            let changelog = Changelog::new(releases, formatted_config, None)?;
+            let mut out = Vec::new();
+            changelog.generate(&mut out)?;
+            String::from_utf8(out).expect("output should be valid utf-8")
+        };
+
+        assert_eq!(formatted, crate::markdown::format_markdown(&plain)?);
+        // The fixture output isn't already normalized, so formatting changes it.
+        assert_ne!(plain, formatted);
 
         Ok(())
     }
@@ -1778,6 +2020,7 @@ chore(deps): fix broken deps
         let config = Config {
             changelog: ChangelogConfig {
                 header: None,
+                header_marker: String::from("<!-- git-cliff: end of header -->"),
                 body: String::from(
                     "{% for entry in commits | commit_groups(groups=commit_parsers_groups) %}### \
                      {{ entry.group }}\n{% for commit in entry.commits %}- {{ commit.message \
@@ -1787,6 +2030,7 @@ chore(deps): fix broken deps
                 trim: true,
                 postprocessors: Vec::new(),
                 render_always: false,
+                format: false,
                 output: None,
             },
             git: GitConfig {
@@ -1984,6 +2228,92 @@ chore(deps): fix broken deps
 
         assert_eq!(
             "## New Release\n## Old Release",
+            str::from_utf8(&out).unwrap_or_default()
+        );
+
+        Ok(())
+    }
+    #[test]
+    fn changelog_prepend_strips_formatted_header() -> Result<()> {
+        let (mut config, releases) = get_test_data();
+        config.changelog.header = Some(String::from("Changelog\n=========\n"));
+        config.changelog.body = String::from("## New Release\n");
+        config.changelog.footer = None;
+        config.changelog.postprocessors = Vec::new();
+        config.changelog.format = true;
+
+        // Simulate a changelog that was previously written with formatting on:
+        // its stored header is the formatted version of the configured header,
+        // which no longer matches the raw configured text.
+        let changelog = Changelog::build(vec![releases[0].clone()], config)?;
+        let mut existing = Vec::new();
+        changelog.generate(&mut existing)?;
+        let existing = String::from_utf8(existing).unwrap_or_default();
+
+        let mut out = Vec::new();
+        changelog.prepend(existing, &mut out)?;
+        let out = String::from_utf8(out).unwrap_or_default();
+
+        assert_eq!(
+            1,
+            out.matches("Changelog").count(),
+            "header should not be duplicated on prepend:\n{out}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn changelog_prepend_replaces_a_changed_header_template() -> Result<()> {
+        let (mut config, releases) = get_test_data();
+        config.changelog.header = Some(String::from("# Changelog for {{ project }}"));
+        config.changelog.body = String::from("## Old Release");
+        config.changelog.footer = None;
+        config.changelog.postprocessors = Vec::new();
+
+        let mut old_changelog = Changelog::build(vec![releases[0].clone()], config.clone())?;
+        old_changelog.add_context("project", "old")?;
+        let mut existing = Vec::new();
+        old_changelog.generate(&mut existing)?;
+        assert!(str::from_utf8(&existing)?.contains(&old_changelog.config.changelog.header_marker));
+
+        config.changelog.body = String::from("## New Release");
+        let mut new_changelog = Changelog::build(vec![releases[0].clone()], config)?;
+        new_changelog.add_context("project", "new")?;
+        let mut out = Vec::new();
+        new_changelog.prepend(str::from_utf8(&existing)?.to_owned(), &mut out)?;
+
+        assert_eq!(
+            "# Changelog for new\n<!-- git-cliff: end of header -->\n## New Release\n## Old \
+             Release",
+            str::from_utf8(&out).unwrap_or_default()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn changelog_prepend_uses_configured_header_marker() -> Result<()> {
+        let (mut config, releases) = get_test_data();
+        config.changelog.header = Some(String::from("# Changelog for {{ project }}"));
+        config.changelog.header_marker = String::from("<!-- custom header boundary -->");
+        config.changelog.body = String::from("## Old Release");
+        config.changelog.footer = None;
+        config.changelog.postprocessors = Vec::new();
+
+        let mut old_changelog = Changelog::build(vec![releases[0].clone()], config.clone())?;
+        old_changelog.add_context("project", "old")?;
+        let mut existing = Vec::new();
+        old_changelog.generate(&mut existing)?;
+
+        config.changelog.body = String::from("## New Release");
+        let mut new_changelog = Changelog::build(vec![releases[0].clone()], config)?;
+        new_changelog.add_context("project", "new")?;
+        let mut out = Vec::new();
+        new_changelog.prepend(str::from_utf8(&existing)?.to_owned(), &mut out)?;
+
+        assert_eq!(
+            "# Changelog for new\n<!-- custom header boundary -->\n## New Release\n## Old Release",
             str::from_utf8(&out).unwrap_or_default()
         );
 

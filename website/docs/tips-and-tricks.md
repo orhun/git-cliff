@@ -109,6 +109,30 @@ commit_parsers = [
 {% endif %}
 ```
 
+## Link the issues a commit closes
+
+[`link_parsers`](/docs/configuration/git#link_parsers) run on the whole commit message, body included. When pull requests are squash-merged, the PR description usually ends up in the commit body, so a parser can collect closing keywords such as `Closes #123` or `Fixes: #45`:
+
+```toml
+[git]
+link_parsers = [
+  { pattern = '(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#(\d+)', text = "#$1", href = "https://github.com/orhun/git-cliff/issues/$1" },
+]
+```
+
+Then render the links next to each entry:
+
+```jinja2
+- {{ commit.message | split(pat="\n") | first | upper_first }}\
+  {% for link in commit.links %} ([{{ link.text }}]({{ link.href }})){% endfor %}
+```
+
+:::tip
+
+Every link parser runs on the message, so adding a generic `#(\d+)` parser as well would link the same issue twice. Keep only the closing-keyword parser if you want just the closed issues.
+
+:::
+
 ## Use GitHub PR labels as groups
 
 ```toml
@@ -160,3 +184,15 @@ This will generate the changelog using only local Git commit information.
 Note that PR titles, labels, and other remote metadata will not be included in offline mode.
 
 :::
+
+## Parsing commits with multiple parsers
+
+Use `continue = true` to apply more than one [`commit_parser`](/docs/configuration/git#commit_parsers) to a commit:
+
+```toml
+[git]
+commit_parsers = [
+  { footer = "^Component:Billing$", scope = "billing", continue = true },
+  { message = "^feat", group = "Features" },
+]
+```

@@ -6,6 +6,8 @@
 
 /// Command-line argument parser.
 pub mod args;
+mod config_path;
+mod file;
 
 /// Custom logger implementation.
 pub mod logger;
@@ -36,12 +38,10 @@ pub fn check_new_version() {
     let pkg_name = env!("CARGO_PKG_NAME");
     let pkg_version = env!("CARGO_PKG_VERSION");
     let informer = update_informer::new(update_informer::registry::Crates, pkg_name, pkg_version);
-    if let Some(new_version) = informer.check_version().ok().flatten() {
-        if new_version.semver().pre.is_empty() {
-            tracing::info!(
-                "A new version of {pkg_name} is available: v{pkg_version} -> {new_version}",
-            );
-        }
+    if let Some(new_version) = informer.check_version().ok().flatten() &&
+        new_version.semver().pre.is_empty()
+    {
+        tracing::info!("A new version of {pkg_name} is available: v{pkg_version} -> {new_version}",);
     }
 }
 
@@ -108,15 +108,15 @@ fn determine_commit_range(
                 commit_range = Some(format!("{tag1}..{tag2}"));
             }
         }
-    } else if commit_range.is_none() {
-        if let Some(tag_limit) = config.git.limit_tags.filter(|limit| *limit > 0) {
-            let tag_index = tags.len().saturating_sub(tag_limit);
-            if let (Some((tag1, _)), Some((tag2, _))) = (tags.get_index(tag_index), tags.last()) {
-                if tag1 == tag2 {
-                    commit_range = Some(tag2.to_owned());
-                } else {
-                    commit_range = Some(format!("{tag1}..{tag2}"));
-                }
+    } else if commit_range.is_none() &&
+        let Some(tag_limit) = config.git.limit_tags.filter(|limit| *limit > 0)
+    {
+        let tag_index = tags.len().saturating_sub(tag_limit);
+        if let (Some((tag1, _)), Some((tag2, _))) = (tags.get_index(tag_index), tags.last()) {
+            if tag1 == tag2 {
+                commit_range = Some(tag2.to_owned());
+            } else {
+                commit_range = Some(format!("{tag1}..{tag2}"));
             }
         }
     }
@@ -203,6 +203,32 @@ pub fn init_config_from(
     Ok(())
 }
 
+/// Returns the include pattern that scopes the changelog to `workdir`.
+///
+/// Diff paths are relative to the repository root and always use `/`, so the
+/// pattern is built the same way, with a trailing `/` so that it expands to a
+/// `**` glob. Returns `None` if `workdir` is the repository root itself or is
+/// outside of it.
+fn workdir_include_pattern(root: &Path, workdir: &Path) -> Result<Option<Pattern>> {
+    // Both sides are canonicalized: on Windows, `fs::canonicalize` returns a
+    // `\\?\` verbatim path, which never starts with the root reported by git.
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let workdir = fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    let Ok(rel) = workdir.strip_prefix(&root) else {
+        return Ok(None);
+    };
+    if rel.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    // Git diff paths always use `/`, even on Windows; keep the glob separator
+    // platform-independent instead of using the native path separator.
+    let pattern = rel
+        .components()
+        .map(|c| format!("{}/", c.as_os_str().to_string_lossy()))
+        .collect::<String>();
+    Ok(Some(Pattern::new(&pattern)?))
+}
+
 /// Processes the tags and commits for creating release entries for the
 /// changelog.
 ///
@@ -223,6 +249,7 @@ fn process_repository<'a>(
     let count_tags = config.git.count_tags.as_ref();
     let recurse_submodules = config.git.recurse_submodules.unwrap_or(false);
     let compute_commit_statistics = args.context || config.uses_commit_statistics()?;
+    let compute_commit_short_id = args.context || config.uses_commit_short_id()?;
     tags.retain(|_, tag| {
         let name = &tag.name;
 
@@ -311,21 +338,32 @@ fn process_repository<'a>(
     // Additionally, if `include_path` is already explicitly set, it might be preferable to append.
     let cwd = env::current_dir()?;
     let mut include_path = config.git.include_paths.clone();
-    if let Ok(root) = repository.root_path() {
-        if cwd.starts_with(&root) &&
-            cwd != root &&
-            args.repository.as_ref().is_none_or(Vec::is_empty) &&
-            args.workdir.is_none() &&
-            include_path.is_empty()
-        {
-            let path = cwd.join("**").join("*");
-            if let Ok(stripped) = path.strip_prefix(root) {
-                tracing::info!(
-                    "Including changes from the current directory: {}",
-                    cwd.display()
-                );
-                include_path = vec![Pattern::new(stripped.to_string_lossy().as_ref())?];
-            }
+    // When `--workdir` is set, scope the changelog to that directory by turning it
+    // into a repo-relative include pattern. Diff paths are relative to the repo
+    // root, so the pattern must be too; an absolute or cwd-relative pattern would
+    // match nothing and produce an empty changelog (see #1369). If `workdir`
+    // resolves to the repo root itself, no filter is added so everything is kept.
+    if let Some(workdir) = &args.workdir &&
+        let Ok(root) = repository.root_path() &&
+        let Some(pattern) = workdir_include_pattern(&root, &cwd.join(workdir))? &&
+        !include_path.iter().any(|p| p.as_str() == pattern.as_str())
+    {
+        include_path.push(pattern);
+    }
+    if let Ok(root) = repository.root_path() &&
+        cwd.starts_with(&root) &&
+        cwd != root &&
+        args.repository.as_ref().is_none_or(Vec::is_empty) &&
+        args.workdir.is_none() &&
+        include_path.is_empty()
+    {
+        let path = cwd.join("**").join("*");
+        if let Ok(stripped) = path.strip_prefix(root) {
+            tracing::info!(
+                "Including changes from the current directory: {}",
+                cwd.display()
+            );
+            include_path = vec![Pattern::new(stripped.to_string_lossy().as_ref())?];
         }
     }
 
@@ -411,6 +449,9 @@ fn process_repository<'a>(
     for git_commit in ordered_commits {
         let release = releases.last_mut().unwrap();
         let mut commit = Commit::from(git_commit);
+        if compute_commit_short_id {
+            commit.set_short_id(git_commit)?;
+        }
         if compute_commit_statistics {
             commit.statistics = match repository.commit_statistics(git_commit) {
                 Ok(statistics) => statistics,
@@ -538,43 +579,15 @@ fn process_repository<'a>(
     }
 
     // Set custom message for the latest release.
-    if let Some(message) = &args.with_tag_message {
-        if let Some(latest_release) = releases
+    if let Some(message) = &args.with_tag_message &&
+        let Some(latest_release) = releases
             .iter_mut()
             .rfind(|release| !release.commits.is_empty())
-        {
-            latest_release.message = Some(message.to_owned());
-        }
+    {
+        latest_release.message = Some(message.to_owned());
     }
 
     Ok(releases)
-}
-
-/// Determines which configuration file to use.
-///
-/// An explicit path is used when it exists. When the given path does not
-/// exist, another configuration source is used instead.
-///
-/// When `--config` is omitted, a project configuration is discovered by
-/// searching a starting directory and its ancestors, then the user
-/// configuration directory. Discovery starts from `--workdir` when it is
-/// given, so that it follows the directory git-cliff was asked to operate on
-/// rather than the directory it was invoked from.
-fn resolve_config_path(
-    config: Option<&Path>,
-    workdir: Option<&Path>,
-    current_dir: &Path,
-    user_config: impl FnOnce() -> Option<PathBuf>,
-) -> Option<PathBuf> {
-    match config {
-        Some(path) if path.exists() => Some(path.to_path_buf()),
-        Some(_) => user_config(),
-        None => workdir
-            .unwrap_or(current_dir)
-            .ancestors()
-            .find_map(Config::retrieve_project_config_path)
-            .or_else(user_config),
-    }
 }
 
 /// Runs `git-cliff`.
@@ -648,32 +661,32 @@ pub fn run_with_changelog_modifier<'a>(
         if let Some(body_file) = args.body_file {
             args.body_file = Some(workdir.join(body_file));
         }
-        // pushing an empty component force-adds a trailing path separator
-        // which is needed for correct glob expansion
-        args.include_path = Some(vec![Pattern::new(
-            workdir.join("").to_string_lossy().as_ref(),
-        )?]);
     }
 
     // Parse the configuration file, loading the default configuration if none
     // is found. The filesystem is only consulted once `--config-url` and the
     // built-in configurations have been ruled out, so that naming a built-in
     // configuration does not report a missing file.
+    let style = args.style.as_deref();
     let mut config = if let Some(url) = &args.config_url {
         tracing::debug!("Using configuration file from: {url}");
         #[cfg(feature = "remote")]
         {
-            reqwest::blocking::get(url.clone())?
+            let contents = reqwest::blocking::get(url.clone())?
                 .error_for_status()?
-                .text()?
-                .parse()?
+                .text()?;
+            Config::parse_with_style(&contents, style)?
         }
         #[cfg(not(feature = "remote"))]
         unreachable!("This option is not available without the 'remote' build-time feature");
     } else if let Some(Ok((config, name))) = builtin_config {
         tracing::info!("Using built-in configuration file: {name}");
-        config
-    } else if let Some(config_path) = resolve_config_path(
+        if style.is_some() {
+            Config::parse_with_style(&BuiltinConfig::get_config(name)?, style)?
+        } else {
+            config
+        }
+    } else if let Some(config_path) = config_path::resolve_config_path(
         args.config.as_deref(),
         args.workdir.as_deref(),
         &env::current_dir()?,
@@ -683,9 +696,9 @@ pub fn run_with_changelog_modifier<'a>(
         {
             tracing::info!("Using configuration from: {}", config_path.display());
         }
-        Config::load(&config_path)?
+        Config::load_with_style(&config_path, style)?
     } else if let Some(contents) = Config::read_from_manifest()? {
-        contents.parse()?
+        Config::parse_with_style(&contents, style)?
     } else {
         #[allow(clippy::unnecessary_debug_formatting)]
         if !args.context {
@@ -694,7 +707,7 @@ pub fn run_with_changelog_modifier<'a>(
                 args.config.as_deref().unwrap_or(Path::new(DEFAULT_CONFIG))
             );
         }
-        EmbeddedConfig::parse()?
+        Config::parse_with_style(&EmbeddedConfig::get_config()?, style)?
     };
 
     // Update the configuration based on command line arguments and vice versa.
@@ -931,6 +944,24 @@ pub fn write_changelog<W: io::Write>(
         .output
         .clone()
         .or(changelog.config.changelog.output.clone());
+    // Markdown formatting only makes sense for Markdown output. Detect it from
+    // the file extension (stdout and extension-less paths are treated as
+    // Markdown, matching git-cliff's default output). The prepend target is a
+    // destination too, so its extension is checked as well.
+    if changelog.config.changelog.format {
+        let is_markdown_path = |path: &PathBuf| {
+            path.extension()
+                .is_none_or(|ext| ext.eq_ignore_ascii_case("md"))
+        };
+        let is_markdown = output.as_ref().is_none_or(is_markdown_path) &&
+            args.prepend.as_ref().is_none_or(is_markdown_path);
+        if !is_markdown {
+            tracing::warn!(
+                "`changelog.format` is enabled but the output is not Markdown; skipping formatting"
+            );
+            changelog.config.changelog.format = false;
+        }
+    }
     if args.bump.is_some() || args.bumped_version {
         let current_version = changelog.releases.first().and_then(|release| {
             release.version.clone().or_else(|| {
@@ -957,12 +988,12 @@ pub fn write_changelog<W: io::Write>(
         } else {
             return Ok(());
         };
-        if let Some(tag_pattern) = &changelog.config.git.tag_pattern {
-            if !tag_pattern.is_match(&next_version) {
-                return Err(Error::ChangelogError(format!(
-                    "Next version ({next_version}) does not match the tag pattern: {tag_pattern}",
-                )));
-            }
+        if let Some(tag_pattern) = &changelog.config.git.tag_pattern &&
+            !tag_pattern.is_match(&next_version)
+        {
+            return Err(Error::ChangelogError(format!(
+                "Next version ({next_version}) does not match the tag pattern: {tag_pattern}",
+            )));
         }
         if args.bumped_version {
             if changelog.config.changelog.output.is_none() {
@@ -979,12 +1010,43 @@ pub fn write_changelog<W: io::Write>(
     }
     if let Some(path) = &args.prepend {
         let changelog_before = fs::read_to_string(path)?;
-        let mut out = io::BufWriter::new(File::create(path)?);
-        changelog.prepend(changelog_before, &mut out)?;
+        file::write(path, |out| {
+            changelog.prepend(changelog_before, out)?;
+            Ok(())
+        })?;
     }
     if output.is_some() || args.prepend.is_none() {
         changelog.generate(&mut out)?;
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+    use temp_dir::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn workdir_include_pattern_is_repo_relative_with_forward_slashes() -> Result<()> {
+        let root = TempDir::with_prefix("git-cliff-")?;
+        let workdir = root.path().join("sub").join("dir");
+        fs::create_dir_all(&workdir)?;
+        assert_eq!(
+            Some("sub/dir/"),
+            workdir_include_pattern(root.path(), &workdir)?
+                .as_ref()
+                .map(Pattern::as_str)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn workdir_include_pattern_is_none_for_repo_root() -> Result<()> {
+        let root = TempDir::with_prefix("git-cliff-")?;
+        assert_eq!(None, workdir_include_pattern(root.path(), root.path())?);
+        Ok(())
+    }
 }

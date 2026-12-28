@@ -103,6 +103,14 @@ impl Release<'_> {
         self.calculate_next_version_with_config(&Bump::default())
     }
 
+    /// Retains matching commits in both the repository and its submodules.
+    pub(super) fn retain_commits(&mut self, keep: impl Fn(&Commit) -> bool) {
+        self.commits.retain(&keep);
+        for commits in self.submodule_commits.values_mut() {
+            commits.retain(&keep);
+        }
+    }
+
     /// Returns a new `Release` instance with aggregated statistics populated.
     ///
     /// This method computes various statistics from the release data and sets
@@ -112,23 +120,6 @@ impl Release<'_> {
     pub fn with_statistics(mut self) -> Self {
         self.statistics = Some((&self).into());
         self
-    }
-
-    /// Clone this release for changelog rendering, omitting commits marked
-    /// with `skip = "changelog"`.
-    ///
-    /// The original release is left unchanged so version bumping can still
-    /// see those commits. Submodule commit lists are filtered the same way.
-    #[must_use]
-    pub(crate) fn for_changelog(&self) -> Self {
-        let mut release = self.clone();
-        release
-            .commits
-            .retain(|commit| commit.should_include_in_changelog());
-        for commits in release.submodule_commits.values_mut() {
-            commits.retain(|commit| commit.should_include_in_changelog());
-        }
-        release
     }
 
     /// Calculates the next version based on the commits.
@@ -222,7 +213,7 @@ impl Release<'_> {
                             &old_semver,
                             self.commits
                                 .iter()
-                                .filter(|commit| commit.should_include_in_bump())
+                                .filter(|commit| commit.include_in_bump.unwrap_or(true))
                                 .map(|commit| {
                                     let message = commit.raw_message().trim_end();
                                     // When conventional commits are disabled,
@@ -680,6 +671,50 @@ mod test {
         )?;
         assert_eq!("1.0.0", result.version);
         assert_eq!(None, result.bump_type);
+
+        Ok(())
+    }
+
+    #[test]
+    fn bump_with_space_in_scope() -> Result<()> {
+        fn build_release<'a>(version: &str, commits: &'a [&str]) -> Release<'a> {
+            Release {
+                version: None,
+                commits: commits
+                    .iter()
+                    .map(|v| Commit::from((*v).to_string()))
+                    .collect(),
+                previous: Some(Box::new(Release {
+                    version: Some(String::from(version)),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }
+        }
+
+        // A scope containing a space must not stop the bump from seeing the
+        // commit type or the breaking `!` marker.
+        // (https://github.com/orhun/git-cliff/issues/1008)
+
+        // Breaking change with a space in the scope bumps the major version.
+        let release = build_release("1.0.0", &["feat(my scope)!: breaking change"]);
+        let result = release.calculate_next_version_with_config(&Bump::default())?;
+        assert_eq!("2.0.0", result.version);
+        assert_eq!(Some(BumpType::Major), result.bump_type);
+
+        // A plain feature with a space in the scope bumps the minor version.
+        let release = build_release("1.0.0", &["feat(my scope): add a thing"]);
+        let result = release.calculate_next_version_with_config(&Bump::default())?;
+        assert_eq!("1.1.0", result.version);
+        assert_eq!(Some(BumpType::Minor), result.bump_type);
+
+        // The same holds for the `BREAKING CHANGE:` footer form.
+        let release = build_release("1.0.0", &[
+            "feat(my scope): add a thing\n\nBREAKING CHANGE: drops the old API"
+        ]);
+        let result = release.calculate_next_version_with_config(&Bump::default())?;
+        assert_eq!("2.0.0", result.version);
+        assert_eq!(Some(BumpType::Major), result.bump_type);
 
         Ok(())
     }

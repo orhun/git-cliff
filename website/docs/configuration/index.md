@@ -42,6 +42,31 @@ The global configuration file is located at:
 
 On macOS, the legacy `~/Library/Application Support/git-cliff/cliff.toml` path is also supported for backwards compatibility.
 
+## Named Changelog Styles
+
+Use `--style <NAME>` when you publish changelogs in different formats from the same Git history. Define the default output in `[changelog]` and add a table for each named style.
+
+```toml
+[changelog]
+header = "# Changelog\n"
+output = "CHANGELOG.md"
+
+[changelog.text]
+header = "Release notes\n"
+body = """
+{% for commit in commits %}- {{ commit.message }}
+{% endfor %}
+"""
+output = "release-notes.txt"
+```
+
+```sh
+git-cliff
+git-cliff --style text
+```
+
+Each invocation renders one style. A named style inherits omitted fields from `[changelog]` and uses the same Git settings. Style names are case sensitive. An unknown name causes the command to fail. Environment overrides and command-line options such as `--body` and `--output` take precedence over the selected style.
+
 ## Environment Configuration Overrides
 
 It's possible to use environment variables to override configuration elements. If an environment variable matches a configuration element, the variable's value will be used instead of the element's.

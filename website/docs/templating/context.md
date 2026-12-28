@@ -29,6 +29,7 @@ following context is generated to use for templating:
   "commits": [
     {
       "id": "e795460c9bb7275294d1fa53a9d73258fb51eb10",
+      "short_id": "e795460",
       "group": "<type> (overridden by commit_parsers)",
       "scope": "[scope]",
       "message": "<description>",
@@ -188,6 +189,7 @@ If [`conventional_commits`](/docs/configuration/git#conventional_commits) is set
   "commits": [
     {
       "id": "e795460c9bb7275294d1fa53a9d73258fb51eb10",
+      "short_id": "e795460",
       "group": "(overridden by commit_parsers)",
       "scope": "(overridden by commit_parsers)",
       "message": "(full commit message including description, footers, etc.)",

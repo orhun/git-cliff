@@ -217,11 +217,12 @@ impl Repository {
     }
 
     /// Filters out commits listed in the repository's `.git-blame-ignore-revs`
-    /// file, as well as commits that only modify that file.
+    /// file.
     ///
     /// Mirrors the file `git blame --ignore-revs-file` reads: one commit
     /// hash per line, blank lines and `#`-comments ignored. Hashes may be
-    /// abbreviated. Does nothing if the file does not exist.
+    /// abbreviated. Does nothing if the file does not exist. Commits that
+    /// merely modify the file are kept unless their own hash is listed.
     pub fn filter_git_blame_ignore_revs(&self, commits: &mut Vec<Commit<'_>>) {
         let Ok(root) = self.root_path() else {
             return;
@@ -239,11 +240,7 @@ impl Repository {
         }
         commits.retain(|commit| {
             let id = commit.id().to_string();
-            if ignored_ids.iter().any(|ignored| id.starts_with(ignored)) {
-                return false;
-            }
-            let changed_files = self.commit_changed_files(commit);
-            !(changed_files.len() == 1 && changed_files[0] == Path::new(GIT_BLAME_IGNORE_REVS_FILE))
+            !ignored_ids.iter().any(|ignored| id.starts_with(ignored))
         });
     }
 
@@ -380,6 +377,10 @@ impl Repository {
                 })
             }
             (None, Some(exclude_pattern)) => {
+                // don't exclude empty commits
+                if changed_files.is_empty() {
+                    return true;
+                }
                 // check if the commit has at least one changed file that does not
                 // match all exclude patterns.
                 changed_files.iter().any(|path| {
@@ -406,12 +407,11 @@ impl Repository {
 
         // Check the cache first.
         {
-            if let Ok(result) = cacache::read_sync(&self.changed_files_cache_path, &cache_key) {
-                if let Ok((files, _)) =
+            if let Ok(result) = cacache::read_sync(&self.changed_files_cache_path, &cache_key) &&
+                let Ok((files, _)) =
                     bincode::decode_from_slice(&result, bincode::config::standard())
-                {
-                    return files;
-                }
+            {
+                return files;
             }
         }
 
@@ -518,6 +518,7 @@ impl Repository {
                 name: tag.name().unwrap_or_default().to_owned(),
                 message: tag
                     .message()
+                    .unwrap_or_default()
                     .map(|msg| TAG_SIGNATURE_REGEX.replace(msg, "").trim().to_owned()),
             },
             _ => Tag {
@@ -530,10 +531,10 @@ impl Repository {
     /// Returns the commit object of the given ID.
     #[must_use]
     pub fn find_commit(&self, id: &str) -> Option<Commit<'_>> {
-        if let Ok(oid) = Oid::from_str(id) {
-            if let Ok(commit) = self.inner.find_commit(oid) {
-                return Some(commit);
-            }
+        if let Ok(oid) = Oid::from_str(id) &&
+            let Ok(commit) = self.inner.find_commit(oid)
+        {
+            return Some(commit);
         }
         None
     }
@@ -566,6 +567,7 @@ impl Repository {
         for name in tag_names
             .iter()
             .flatten()
+            .flatten()
             .filter(|tag_name| pattern.as_ref().is_none_or(|pat| pat.is_match(tag_name)))
             .map(String::from)
         {
@@ -593,6 +595,8 @@ impl Repository {
                         name: tag.name().map(String::from).unwrap_or(name),
                         message: tag
                             .message()
+                            .ok()
+                            .flatten()
                             .map(|msg| TAG_SIGNATURE_REGEX.replace(msg, "").trim().to_owned()),
                     }));
                 }
@@ -674,13 +678,15 @@ impl Repository {
                         "branch name is not valid"
                     )))?
                 ))?;
-                let upstream_name = upstream.as_str().ok_or_else(|| {
-                    Error::RepoError(String::from("name of the upstream remote is not valid"))
+                let upstream_name = upstream.as_str().map_err(|err| {
+                    Error::RepoError(format!("name of the upstream remote is not valid: {err}"))
                 })?;
                 let origin = &self.inner.find_remote(upstream_name)?;
                 let url = origin
                     .url()
-                    .ok_or_else(|| Error::RepoError(String::from("failed to get the remote URL")))?
+                    .map_err(|err| {
+                        Error::RepoError(format!("failed to get the remote URL: {err}"))
+                    })?
                     .to_string();
                 tracing::trace!("Upstream URL: {url}");
                 return find_remote(&url);
@@ -847,6 +853,21 @@ mod test {
     }
 
     #[test]
+    fn short_id_matches_git_rev_parse_short() -> Result<()> {
+        let repository = get_repository()?;
+        let commits = repository.commits(None, None, None, false)?;
+        let git_commit = commits.first().expect("no commits found");
+        let mut commit = AppCommit::from(git_commit);
+        commit.set_short_id(git_commit)?;
+        let expected = Command::new("git")
+            .args(["rev-parse", "--short", &commit.id])
+            .output()?
+            .stdout;
+        assert_eq!(str::from_utf8(&expected)?.trim_ascii_end(), commit.short_id);
+        Ok(())
+    }
+
+    #[test]
     fn commit_search() -> Result<()> {
         let repository = get_repository()?;
         assert!(
@@ -908,13 +929,21 @@ mod test {
         let commit = create_commit_with_files(&repo, vec![("initial.txt", "initial content")]);
 
         Command::new("git")
-            .args(["tag", "-a", "v1.0.0-staging", "-m", "s"])
+            .args(["tag", "-a", "v1.0.0-staging", "--no-sign", "-m", "s"])
             .current_dir(path)
             .output()?;
 
         // nested tag: v1.0.0-stable -> v1.0.0-staging -> commit
         Command::new("git")
-            .args(["tag", "-a", "v1.0.0-stable", "-m", "s", "v1.0.0-staging"])
+            .args([
+                "tag",
+                "-a",
+                "v1.0.0-stable",
+                "--no-sign",
+                "-m",
+                "s",
+                "v1.0.0-staging",
+            ])
             .current_dir(path)
             .output()?;
 
@@ -1189,16 +1218,36 @@ mod test {
             .expect("failed to get the last commit")
     }
 
+    fn create_empty_commit(repo: &Repository) -> Commit<'_> {
+        let output = Command::new("git")
+            .args([
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "--message",
+                "empty commit",
+            ])
+            .current_dir(&repo.path)
+            .output()
+            .expect("failed to execute git commit");
+        assert!(output.status.success(), "git commit failed {output:?}");
+
+        repo.inner
+            .head()
+            .and_then(|head| head.peel_to_commit())
+            .expect("failed to get the last commit")
+    }
+
     #[test]
-    fn filter_git_blame_ignore_revs_removes_listed_and_ignore_file_only_commits() {
+    fn filter_git_blame_ignore_revs_removes_only_listed_commits() {
         let (repo, _temp_dir) = create_temp_repo();
 
         let normal_commit_1 = create_commit_with_files(&repo, vec![("file1.txt", "content1")]);
         let ignored_commit = create_commit_with_files(&repo, vec![("file2.txt", "content2")]);
         let normal_commit_2 = create_commit_with_files(&repo, vec![("file3.txt", "content3")]);
 
-        // A commit that only adds/updates the ignore file itself should also
-        // be filtered out, regardless of whether it lists itself.
+        // The ignore file lists the ignored commit but not the commit that
+        // creates/updates the file itself, so the latter must be kept.
         let ignore_file_contents = format!("# comment\n{}\n", ignored_commit.id());
         let ignore_file_commit = create_commit_with_files(&repo, vec![(
             ".git-blame-ignore-revs",
@@ -1220,8 +1269,38 @@ mod test {
             "commit listed in .git-blame-ignore-revs should be filtered out"
         );
         assert!(
-            !remaining_ids.contains(&ignore_file_commit.id()),
-            "commit that only touches .git-blame-ignore-revs should be filtered out"
+            remaining_ids.contains(&ignore_file_commit.id()),
+            "unlisted commit that only touches .git-blame-ignore-revs should be kept"
+        );
+        assert_eq!(commits.len(), 3);
+    }
+
+    #[test]
+    fn filter_git_blame_ignore_revs_matches_abbreviated_hashes() {
+        let (repo, _temp_dir) = create_temp_repo();
+
+        let ignored_commit = create_commit_with_files(&repo, vec![("file1.txt", "content1")]);
+        create_commit_with_files(&repo, vec![("file2.txt", "content2")]);
+
+        let abbreviated = ignored_commit.id().to_string()[..7].to_string();
+        let ignore_file_contents = format!("# comment\n{abbreviated}\n");
+        create_commit_with_files(&repo, vec![(
+            ".git-blame-ignore-revs",
+            ignore_file_contents.as_str(),
+        )]);
+
+        let mut commits = repo
+            .commits(None, None, None, false)
+            .expect("failed to get commits");
+        assert_eq!(commits.len(), 3, "sanity check before filtering");
+
+        repo.filter_git_blame_ignore_revs(&mut commits);
+
+        let remaining_ids: Vec<_> = commits.iter().map(git2::Commit::id).collect();
+        assert!(
+            !remaining_ids.contains(&ignored_commit.id()),
+            "commit with an abbreviated hash listed in .git-blame-ignore-revs should be filtered \
+             out"
         );
         assert_eq!(commits.len(), 2);
     }
@@ -1357,6 +1436,31 @@ mod test {
                 Some(vec![new_pattern("**/*.txt")]).as_ref(),
             );
             assert!(!retain, "exclude: **/*.txt");
+        }
+
+        let empty_commit = create_empty_commit(&repo);
+
+        {
+            let retain = repo.should_retain_commit(&empty_commit, None, None);
+            assert!(retain, "empty commit, no include/exclude patterns");
+        }
+
+        {
+            let retain = repo.should_retain_commit(
+                &empty_commit,
+                None,
+                Some(vec![new_pattern("**/*.txt")]).as_ref(),
+            );
+            assert!(retain, "empty commit, exclude: **/*.txt");
+        }
+
+        {
+            let retain = repo.should_retain_commit(
+                &empty_commit,
+                Some(vec![new_pattern("**")]).as_ref(),
+                None,
+            );
+            assert!(!retain, "empty commit, include: **");
         }
     }
 }

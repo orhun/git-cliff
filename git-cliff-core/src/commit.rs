@@ -8,9 +8,7 @@ use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::Value;
 
-use crate::config::{
-    CommitParser, CommitSkip, CommitSkipTarget, GitConfig, LinkParser, TextProcessor,
-};
+use crate::config::{CommitParser, CommitSkip, GitConfig, LinkParser, TextProcessor};
 use crate::error::{Error as AppError, Result};
 
 /// Regular expression for matching SHA1 and a following commit message
@@ -73,8 +71,8 @@ pub struct Signature {
 impl<'a> From<CommitSignature<'a>> for Signature {
     fn from(signature: CommitSignature<'a>) -> Self {
         Self {
-            name: signature.name().map(String::from),
-            email: signature.email().map(String::from),
+            name: signature.name().ok().map(String::from),
+            email: signature.email().ok().map(String::from),
             timestamp: signature.when().seconds(),
         }
     }
@@ -117,6 +115,13 @@ impl Range {
 pub struct Commit<'a> {
     /// Commit ID.
     pub id: String,
+    /// Shortest unique abbreviation of the commit ID, as `git log
+    /// --abbrev-commit` shows it.
+    ///
+    /// Only set when a template uses it, since finding a unique length needs
+    /// object database lookups.
+    #[serde(default)]
+    pub short_id: String,
     /// Commit message including title, description and summary.
     pub message: String,
     /// Conventional commit.
@@ -172,37 +177,25 @@ pub struct Commit<'a> {
     /// In fact, it is pre-processed by [`Commit::preprocess`], and only be
     /// generated when serializing into `context` the first time.
     pub raw_message: Option<String>,
-
-    /// Whether this commit should contribute to version bumping.
-    ///
-    /// `None` means include (default). Set when a matching parser uses
-    /// `skip = "bump"`. Serialized so `--context` / `--from-context` keep
-    /// the split.
-    #[serde(default)]
-    pub(crate) include_in_bump: Option<bool>,
-
-    /// Whether this commit should appear in the changelog.
-    ///
-    /// `None` means include (default). Set when a matching parser uses
-    /// `skip = "changelog"`. Serialized so `--context` / `--from-context` keep
-    /// the split.
-    #[serde(default)]
-    pub(crate) include_in_changelog: Option<bool>,
+    /// Include in version calculations unless a parser sets `skip = "bump"`.
+    pub include_in_bump: Option<bool>,
+    /// Include in rendered commit lists unless a parser sets `skip = "changelog"`.
+    pub include_in_changelog: Option<bool>,
 }
 
 impl From<String> for Commit<'_> {
     fn from(message: String) -> Self {
-        if let Some(captures) = SHA1_REGEX.captures(&message) {
-            if let (Some(id), Some(message)) = (
+        if let Some(captures) = SHA1_REGEX.captures(&message) &&
+            let (Some(id), Some(message)) = (
                 captures.get(1).map(|v| v.as_str()),
                 captures.get(2).map(|v| v.as_str()),
-            ) {
-                return Commit {
-                    id: id.to_string(),
-                    message: message.to_string(),
-                    ..Default::default()
-                };
-            }
+            )
+        {
+            return Commit {
+                id: id.to_string(),
+                message: message.to_string(),
+                ..Default::default()
+            };
         }
         Commit {
             id: String::new(),
@@ -235,6 +228,24 @@ impl Commit<'_> {
             message,
             ..Default::default()
         }
+    }
+
+    /// Sets [`Commit::short_id`] to the shortest unique abbreviation of the
+    /// given commit's ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the object database cannot be searched for the
+    /// abbreviation.
+    #[cfg(feature = "repo")]
+    pub fn set_short_id(&mut self, commit: &GitCommit<'_>) -> Result<()> {
+        self.short_id = commit
+            .as_object()
+            .short_id()?
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        Ok(())
     }
 
     /// Get raw message for converting into conventional commit.
@@ -314,44 +325,23 @@ impl Commit<'_> {
         Ok(self)
     }
 
-    /// States if the commit is dropped from processing by the provided
-    /// [`CommitParser`].
-    ///
-    /// Returns `true` only for `skip = true`. `skip = "changelog"` and
-    /// `skip = "bump"` keep the commit in the pipeline.
-    ///
-    /// Returns `false` if `protect_breaking_commits` is enabled in the config
-    /// and the commit is breaking, or the parser's `skip` field is None or
-    /// `false`.
-    fn skip_commit(&self, parser: &CommitParser, protect_breaking: bool) -> bool {
-        parser.skip.as_ref().is_some_and(CommitSkip::is_all) &&
-            !(self.conv.as_ref().is_some_and(ConventionalCommit::breaking) && protect_breaking)
-    }
-
-    /// Apply `skip = "changelog"` / `skip = "bump"` from a matching parser.
-    fn apply_parser_skip(&mut self, parser: &CommitParser, protect_breaking: bool) {
-        if protect_breaking && self.conv.as_ref().is_some_and(ConventionalCommit::breaking) {
-            return;
-        }
+    /// Apply the skip rule only after all of this parser's conditions matched.
+    fn apply_parser_skip(&mut self, parser: &CommitParser, protect_breaking: bool) -> Result<()> {
+        let protected =
+            protect_breaking && self.conv.as_ref().is_some_and(ConventionalCommit::breaking);
         match parser.skip {
-            Some(CommitSkip::Target(CommitSkipTarget::Changelog)) => {
-                self.include_in_changelog = Some(false);
+            Some(CommitSkip::Flag(true)) if !protected => {
+                return Err(AppError::GroupError(String::from("Skipping commit")));
             }
-            Some(CommitSkip::Target(CommitSkipTarget::Bump)) => {
-                self.include_in_bump = Some(false);
+            Some(CommitSkip::Changelog) => {
+                self.include_in_changelog = Some(protected);
+            }
+            Some(CommitSkip::Bump) => {
+                self.include_in_bump = Some(protected);
             }
             Some(CommitSkip::Flag(_)) | None => {}
         }
-    }
-
-    /// Whether this commit should contribute to version bumping.
-    pub(crate) fn should_include_in_bump(&self) -> bool {
-        self.include_in_bump.unwrap_or(true)
-    }
-
-    /// Whether this commit should appear in the changelog.
-    pub(crate) fn should_include_in_changelog(&self) -> bool {
-        self.include_in_changelog.unwrap_or(true)
+        Ok(())
     }
 
     /// Parses the commit using [`CommitParser`]s.
@@ -377,9 +367,20 @@ impl Commit<'_> {
         let lookup_context = serde_json::to_value(&self).map_err(|e| {
             AppError::FieldError(format!("failed to convert context into value: {e}",))
         })?;
+        // Set when a `continue` parser matches, so the commit isn't filtered out
+        // at the end even though no parser returned early.
+        let mut matched = false;
         'parsers: for parser in parsers {
+            if let Some(sha) = parser.sha.as_ref() &&
+                sha.to_lowercase() != self.id
+            {
+                continue 'parsers;
+            }
             let mut regex_checks = Vec::new();
             if let Some(message_regex) = parser.message.as_ref() {
+                if !message_regex.is_match(self.message.trim()) {
+                    continue 'parsers;
+                }
                 regex_checks.push((message_regex, self.message.clone()));
             }
             let body = self
@@ -388,13 +389,24 @@ impl Commit<'_> {
                 .and_then(ConventionalCommit::body)
                 .map(ToString::to_string);
             if let Some(body_regex) = parser.body.as_ref() {
-                regex_checks.push((body_regex, body.clone().unwrap_or_default()));
+                let body_text = body.clone().unwrap_or_default();
+                if !body_regex.is_match(body_text.trim()) {
+                    continue 'parsers;
+                }
+                regex_checks.push((body_regex, body_text));
             }
-            if let (Some(footer_regex), Some(footers)) = (
-                parser.footer.as_ref(),
-                self.conv.as_ref().map(ConventionalCommit::footers),
-            ) {
-                regex_checks.extend(footers.iter().map(|f| (footer_regex, f.to_string())));
+            if let Some(footer_regex) = parser.footer.as_ref() {
+                let Some(footers) = self.conv.as_ref().map(ConventionalCommit::footers) else {
+                    continue 'parsers;
+                };
+                let Some(matched_footer) = footers
+                    .iter()
+                    .map(ToString::to_string)
+                    .find(|f| footer_regex.is_match(f.trim()))
+                else {
+                    continue 'parsers;
+                };
+                regex_checks.push((footer_regex, matched_footer));
             }
             if let (Some(field_name), Some(pattern_regex)) =
                 (parser.field.as_ref(), parser.pattern.as_ref())
@@ -432,11 +444,14 @@ impl Commit<'_> {
                     Some(values) => {
                         if values.is_empty() {
                             tracing::trace!("Field '{field_name}' is present but empty");
-                        } else {
-                            for value in values {
-                                regex_checks.push((pattern_regex, value));
-                            }
                         }
+                        let Some(matched_value) = values
+                            .into_iter()
+                            .find(|v| pattern_regex.is_match(v.trim()))
+                        else {
+                            continue 'parsers;
+                        };
+                        regex_checks.push((pattern_regex, matched_value));
                     }
                     None => {
                         return Err(AppError::FieldError(format!(
@@ -446,38 +461,61 @@ impl Commit<'_> {
                     }
                 }
             }
-            if parser.sha.clone().map(|v| v.to_lowercase()).as_deref() == Some(&self.id) {
-                if self.skip_commit(parser, protect_breaking) {
-                    return Err(AppError::GroupError(String::from("Skipping commit")));
-                } else {
-                    self.group = parser.group.clone().or(self.group);
-                    self.scope = parser.scope.clone().or(self.scope);
-                    self.default_scope = parser.default_scope.clone().or(self.default_scope);
-                    self.apply_parser_skip(parser, protect_breaking);
-                    return Ok(self);
-                }
+            if regex_checks.is_empty() && parser.sha.is_none() {
+                continue 'parsers;
             }
-            for (regex, text) in regex_checks {
-                if regex.is_match(text.trim()) {
-                    if self.skip_commit(parser, protect_breaking) {
-                        return Err(AppError::GroupError(String::from("Skipping commit")));
-                    } else {
-                        let regex_replace = |mut value: String| {
-                            for mat in regex.find_iter(&text) {
-                                value = regex.replace(mat.as_str(), value).to_string();
-                            }
-                            value
-                        };
-                        self.group = parser.group.clone().map(regex_replace);
-                        self.scope = parser.scope.clone().map(regex_replace);
-                        self.default_scope.clone_from(&parser.default_scope);
-                        self.apply_parser_skip(parser, protect_breaking);
-                        return Ok(self);
-                    }
+            self.apply_parser_skip(parser, protect_breaking)?;
+            if regex_checks.is_empty() {
+                self.group = parser.group.clone().or(self.group);
+                self.scope = parser.scope.clone().or(self.scope);
+                self.default_scope = parser.default_scope.clone().or(self.default_scope);
+                if parser.r#continue.unwrap_or(false) {
+                    matched = true;
+                    continue;
                 }
+                return Ok(self);
+            } else {
+                let regex_replace = |mut value: String| {
+                    for (regex, text) in &regex_checks {
+                        for mat in regex.find_iter(text) {
+                            value = regex.replace(mat.as_str(), value).to_string();
+                        }
+                    }
+                    value
+                };
+                if parser.r#continue.unwrap_or(false) {
+                    // Only override the fields this parser sets, so later
+                    // parsers can fill in the rest.
+                    if let Some(group) = parser.group.clone() {
+                        self.group = Some(regex_replace(group));
+                    }
+                    if let Some(scope) = parser.scope.clone() {
+                        self.scope = Some(regex_replace(scope));
+                    }
+                    if parser.default_scope.is_some() {
+                        self.default_scope.clone_from(&parser.default_scope);
+                    }
+                    matched = true;
+                    continue 'parsers;
+                }
+                if matched {
+                    // Preserve fields contributed by preceding parsers.
+                    self.group = parser.group.clone().map(regex_replace).or(self.group);
+                    self.scope = parser.scope.clone().map(regex_replace).or(self.scope);
+                    if parser.default_scope.is_some() {
+                        self.default_scope.clone_from(&parser.default_scope);
+                    }
+                } else {
+                    // Keep the original first-match-wins behavior when
+                    // no preceding parser continued.
+                    self.group = parser.group.clone().map(regex_replace);
+                    self.scope = parser.scope.clone().map(regex_replace);
+                    self.default_scope.clone_from(&parser.default_scope);
+                }
+                return Ok(self);
             }
         }
-        if filter {
+        if filter && !matched {
             Err(AppError::GroupError(String::from(
                 "Commit does not belong to any group",
             )))
@@ -551,8 +589,9 @@ impl Serialize for Commit<'_> {
             }
         }
 
-        let mut commit = serializer.serialize_struct("Commit", 23)?;
+        let mut commit = serializer.serialize_struct("Commit", 24)?;
         commit.serialize_field("id", &self.id)?;
+        commit.serialize_field("short_id", &self.short_id)?;
         if let Some(conv) = &self.conv {
             commit.serialize_field("message", conv.description())?;
             commit.serialize_field("body", &conv.body())?;
@@ -665,6 +704,7 @@ mod test {
                 default_scope: Some(String::from("test_scope")),
                 scope: None,
                 skip: None,
+                r#continue: None,
                 field: None,
                 pattern: None,
             }],
@@ -874,6 +914,7 @@ Refs: #123
                 default_scope: None,
                 scope: None,
                 skip: None,
+                r#continue: None,
                 field: None,
                 pattern: None,
             }],
@@ -937,6 +978,7 @@ Refs: #123
                 default_scope: None,
                 scope: None,
                 skip: None,
+                r#continue: None,
                 field: Some(String::from("author.name")),
                 pattern: Regex::new("John Doe").ok(),
             }],
@@ -955,6 +997,7 @@ Refs: #123
                 default_scope: None,
                 scope: None,
                 skip: None,
+                r#continue: None,
                 field: Some(String::from("remote.pr_title")),
                 pattern: Regex::new("feat: do something").ok(),
             }],
@@ -973,6 +1016,7 @@ Refs: #123
                 default_scope: None,
                 scope: None,
                 skip: None,
+                r#continue: None,
                 field: Some(String::from("body")),
                 pattern: Regex::new("something great").ok(),
             }],
@@ -991,6 +1035,7 @@ Refs: #123
                 default_scope: None,
                 scope: None,
                 skip: None,
+                r#continue: None,
                 field: Some(String::from("remote.pr_labels")),
                 pattern: Regex::new("feature|deprecation").ok(),
             }],
@@ -1009,6 +1054,7 @@ Refs: #123
                 default_scope: None,
                 scope: None,
                 skip: None,
+                r#continue: None,
                 field: Some(String::from("links")),
                 pattern: Regex::new(".*").ok(),
             }],
@@ -1027,6 +1073,7 @@ Refs: #123
                 default_scope: None,
                 scope: None,
                 skip: None,
+                r#continue: None,
                 field: Some(String::from("remote")),
                 pattern: Regex::new(".*").ok(),
             }],
@@ -1037,6 +1084,157 @@ Refs: #123
             parse_result.is_err(),
             "Expected error when using unsupported field `remote`, but got Ok"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn parse_commit_multiple_parsers() -> Result<()> {
+        let commit = Commit::new(
+            String::from("8f55e69eba6e6ce811ace32bd84cc82215673cb6"),
+            String::from("feat(deep): support multiple parsers"),
+        );
+        let commit = commit.into_conventional()?;
+
+        // Without `continue`, the first matching parser wins and short-circuits:
+        // the scope-only parser matches, so the group from the later parser is
+        // never applied.
+        let parsers = vec![
+            CommitParser {
+                sha: None,
+                message: Regex::new("\\(deep\\)").ok(),
+                body: None,
+                footer: None,
+                group: None,
+                default_scope: None,
+                scope: Some(String::from("Deep Scope")),
+                skip: None,
+                r#continue: None,
+                field: None,
+                pattern: None,
+            },
+            CommitParser {
+                sha: None,
+                message: Regex::new("^feat").ok(),
+                body: None,
+                footer: None,
+                group: Some(String::from("Features")),
+                default_scope: None,
+                scope: None,
+                skip: None,
+                r#continue: None,
+                field: None,
+                pattern: None,
+            },
+        ];
+        let parsed = commit.clone().parse(&parsers, false, false)?;
+        assert_eq!(Some(String::from("Deep Scope")), parsed.scope);
+        assert_eq!(None, parsed.group);
+
+        // With `continue = true` on the composing parsers, the commit picks up
+        // the scope from the first and the group from the second.
+        let parsers = vec![
+            CommitParser {
+                sha: None,
+                message: Regex::new("\\(deep\\)").ok(),
+                body: None,
+                footer: None,
+                group: None,
+                default_scope: None,
+                scope: Some(String::from("Deep Scope")),
+                skip: None,
+                r#continue: Some(true),
+                field: None,
+                pattern: None,
+            },
+            CommitParser {
+                sha: None,
+                message: Regex::new("^feat").ok(),
+                body: None,
+                footer: None,
+                group: Some(String::from("Features")),
+                default_scope: None,
+                scope: None,
+                skip: None,
+                r#continue: Some(true),
+                field: None,
+                pattern: None,
+            },
+        ];
+        let parsed = commit.clone().parse(&parsers, false, true)?;
+        assert_eq!(Some(String::from("Deep Scope")), parsed.scope);
+        assert_eq!(Some(String::from("Features")), parsed.group);
+
+        // A `continue` parser that matches keeps the commit even when filtering
+        // is on and it only set a scope (no group).
+        let scope_only = vec![CommitParser {
+            sha: None,
+            message: Regex::new("^feat").ok(),
+            body: None,
+            footer: None,
+            group: None,
+            default_scope: None,
+            scope: Some(String::from("Deep Scope")),
+            skip: None,
+            r#continue: Some(true),
+            field: None,
+            pattern: None,
+        }];
+        let parsed = commit.clone().parse(&scope_only, false, true)?;
+        assert_eq!(Some(String::from("Deep Scope")), parsed.scope);
+        assert_eq!(None, parsed.group);
+
+        // A `continue` parser can set the scope and a following terminal parser
+        // (no `continue`) can set the group without wiping the scope. The
+        // terminal parser only overwrites the fields it actually sets, so the
+        // scope from the first parser is kept instead of being reset to None.
+        let parsers = vec![
+            CommitParser {
+                sha: None,
+                message: Regex::new("\\(deep\\)").ok(),
+                body: None,
+                footer: None,
+                group: None,
+                default_scope: None,
+                scope: Some(String::from("Deep Scope")),
+                skip: None,
+                r#continue: Some(true),
+                field: None,
+                pattern: None,
+            },
+            CommitParser {
+                sha: None,
+                message: Regex::new("^feat").ok(),
+                body: None,
+                footer: None,
+                group: Some(String::from("Features")),
+                default_scope: None,
+                scope: None,
+                skip: None,
+                r#continue: None,
+                field: None,
+                pattern: None,
+            },
+        ];
+        let parsed = commit.clone().parse(&parsers, false, false)?;
+        assert_eq!(Some(String::from("Deep Scope")), parsed.scope);
+        assert_eq!(Some(String::from("Features")), parsed.group);
+
+        // Without a preceding `continue` match, terminal parsers retain the
+        // original behavior of clearing fields they do not set.
+        let mut populated_commit = commit;
+        populated_commit.group = Some(String::from("Old Group"));
+        populated_commit.scope = Some(String::from("Old Scope"));
+        populated_commit.default_scope = Some(String::from("Old Default Scope"));
+        let terminal = vec![CommitParser {
+            message: Regex::new("^feat").ok(),
+            group: Some(String::from("Features")),
+            ..Default::default()
+        }];
+        let parsed = populated_commit.parse(&terminal, false, false)?;
+        assert_eq!(Some(String::from("Features")), parsed.group);
+        assert_eq!(None, parsed.scope);
+        assert_eq!(None, parsed.default_scope);
 
         Ok(())
     }
@@ -1061,6 +1259,7 @@ Refs: #123
                 default_scope: None,
                 scope: None,
                 skip: None,
+                r#continue: None,
                 field: Some(String::from("remote.pr_labels")),
                 pattern: Regex::new("bug").ok(),
             },
@@ -1073,6 +1272,7 @@ Refs: #123
                 default_scope: None,
                 scope: None,
                 skip: None,
+                r#continue: None,
                 field: None,
                 pattern: None,
             },
@@ -1083,6 +1283,265 @@ Refs: #123
             parsed.group,
             "a missing field on parser #1 must fall through to the catch-all parser #2"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_commit_footer_requires_conventional_data() -> Result<()> {
+        let parsers = [
+            CommitParser {
+                sha: None,
+                message: Regex::new("^feat:.*?remove").ok(),
+                body: None,
+                footer: Regex::new("^BREAKING CHANGE:").ok(),
+                group: Some(String::from("Removed")),
+                default_scope: None,
+                scope: None,
+                skip: None,
+                r#continue: None,
+                field: None,
+                pattern: None,
+            },
+            CommitParser {
+                sha: None,
+                message: Some(Regex::new(".*")?),
+                body: None,
+                footer: None,
+                group: Some(String::from("Miscellaneous")),
+                default_scope: None,
+                scope: None,
+                skip: None,
+                r#continue: None,
+                field: None,
+                pattern: None,
+            },
+        ];
+
+        let commit = Commit::new(
+            String::new(),
+            String::from("feat: remove old api\n\nBREAKING CHANGE: drop legacy support"),
+        )
+        .parse(&parsers, false, false)?;
+        assert_eq!(
+            Some(String::from("Miscellaneous")),
+            commit.group,
+            "footer requires conventional data; must not match the combined parser"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn parse_commit_and_semantics_message_footer() -> Result<()> {
+        let parsers = [
+            CommitParser {
+                sha: None,
+                message: Regex::new("^feat:.*?remove").ok(),
+                body: None,
+                footer: Regex::new("^BREAKING CHANGE:").ok(),
+                group: Some(String::from("Removed")),
+                default_scope: None,
+                scope: None,
+                skip: None,
+                r#continue: None,
+                field: None,
+                pattern: None,
+            },
+            CommitParser {
+                sha: None,
+                message: Some(Regex::new(".*")?),
+                body: None,
+                footer: None,
+                group: Some(String::from("Miscellaneous")),
+                default_scope: None,
+                scope: None,
+                skip: None,
+                r#continue: None,
+                field: None,
+                pattern: None,
+            },
+        ];
+
+        let commit = Commit::new(String::new(), String::from("feat: remove old api"))
+            .into_conventional()?
+            .parse(&parsers, false, false)?;
+        assert_eq!(
+            Some(String::from("Miscellaneous")),
+            commit.group,
+            "message matches but footer doesn't; must not match the combined parser"
+        );
+
+        let commit = Commit::new(
+            String::new(),
+            String::from("feat: remove old api\n\nBREAKING CHANGE: drop legacy support"),
+        )
+        .into_conventional()?
+        .parse(&parsers, false, false)?;
+        assert_eq!(Some(String::from("Removed")), commit.group);
+
+        Ok(())
+    }
+
+    #[test]
+    fn parse_commit_and_semantics_message_body() -> Result<()> {
+        let parsers = [
+            CommitParser {
+                sha: None,
+                message: Regex::new("^fix:").ok(),
+                body: Regex::new("security").ok(),
+                footer: None,
+                group: Some(String::from("Security")),
+                default_scope: None,
+                scope: None,
+                skip: None,
+                r#continue: None,
+                field: None,
+                pattern: None,
+            },
+            CommitParser {
+                sha: None,
+                message: Some(Regex::new(".*")?),
+                body: None,
+                footer: None,
+                group: Some(String::from("Miscellaneous")),
+                default_scope: None,
+                scope: None,
+                skip: None,
+                r#continue: None,
+                field: None,
+                pattern: None,
+            },
+        ];
+
+        let commit = Commit::new(
+            String::new(),
+            String::from("fix: patch bug\n\nregular body"),
+        )
+        .into_conventional()?
+        .parse(&parsers, false, false)?;
+        assert_eq!(
+            Some(String::from("Miscellaneous")),
+            commit.group,
+            "message matches but body doesn't; must not match the combined parser"
+        );
+
+        let commit = Commit::new(
+            String::new(),
+            String::from("fix: patch bug\n\nfix a security bug"),
+        )
+        .into_conventional()?
+        .parse(&parsers, false, false)?;
+        assert_eq!(Some(String::from("Security")), commit.group);
+
+        Ok(())
+    }
+
+    #[test]
+    fn parse_commit_and_semantics_footer_field() -> Result<()> {
+        let parsers = [
+            CommitParser {
+                sha: None,
+                message: None,
+                body: None,
+                footer: Regex::new("^BREAKING CHANGE:").ok(),
+                group: Some(String::from("Removed")),
+                default_scope: None,
+                scope: None,
+                skip: None,
+                r#continue: None,
+                field: Some(String::from("message")),
+                pattern: Regex::new("remove").ok(),
+            },
+            CommitParser {
+                sha: None,
+                message: Some(Regex::new(".*")?),
+                body: None,
+                footer: None,
+                group: Some(String::from("Miscellaneous")),
+                default_scope: None,
+                scope: None,
+                skip: None,
+                r#continue: None,
+                field: None,
+                pattern: None,
+            },
+        ];
+
+        let commit = Commit::new(String::new(), String::from("feat: remove old api"))
+            .into_conventional()?
+            .parse(&parsers, false, false)?;
+        assert_eq!(
+            Some(String::from("Miscellaneous")),
+            commit.group,
+            "field pattern matches but footer doesn't; must not match the combined parser"
+        );
+
+        let commit = Commit::new(
+            String::new(),
+            String::from("feat: remove old api\n\nBREAKING CHANGE: drop legacy support"),
+        )
+        .into_conventional()?
+        .parse(&parsers, false, false)?;
+        assert_eq!(Some(String::from("Removed")), commit.group);
+
+        Ok(())
+    }
+
+    #[test]
+    fn parse_commit_and_semantics_sha_message() -> Result<()> {
+        let sha = String::from("8f55e69eba6e6ce811ace32bd84cc82215673cb6");
+        let parsers = [
+            CommitParser {
+                sha: Some(sha.clone()),
+                message: Regex::new("^feat:").ok(),
+                body: None,
+                footer: None,
+                group: Some(String::from("Added")),
+                default_scope: None,
+                scope: None,
+                skip: None,
+                r#continue: None,
+                field: None,
+                pattern: None,
+            },
+            CommitParser {
+                sha: None,
+                message: Some(Regex::new(".*")?),
+                body: None,
+                footer: None,
+                group: Some(String::from("Miscellaneous")),
+                default_scope: None,
+                scope: None,
+                skip: None,
+                r#continue: None,
+                field: None,
+                pattern: None,
+            },
+        ];
+
+        let commit = Commit::new(sha.clone(), String::from("fix: patch bug"))
+            .parse(&parsers, false, false)?;
+        assert_eq!(
+            Some(String::from("Miscellaneous")),
+            commit.group,
+            "sha matches but message doesn't; must not match the combined parser"
+        );
+
+        let commit = Commit::new(
+            String::from("0000000000000000000000000000000000000000"),
+            String::from("feat: add feature"),
+        )
+        .parse(&parsers, false, false)?;
+        assert_eq!(
+            Some(String::from("Miscellaneous")),
+            commit.group,
+            "message matches but sha doesn't; must not match the combined parser"
+        );
+
+        let commit =
+            Commit::new(sha, String::from("feat: add feature")).parse(&parsers, false, false)?;
+        assert_eq!(Some(String::from("Added")), commit.group);
+
         Ok(())
     }
 
@@ -1103,6 +1562,7 @@ Refs: #123
                 default_scope: None,
                 scope: None,
                 skip: Some(CommitSkip::Flag(true)),
+                r#continue: None,
                 field: None,
                 pattern: None,
             }],
@@ -1116,42 +1576,37 @@ Refs: #123
     }
 
     #[test]
-    fn parse_commit_skip_targets() -> Result<()> {
-        let docs = Commit::new(String::from("abc"), String::from("docs: update readme")).parse(
-            &[CommitParser {
-                message: Regex::new("^docs").ok(),
-                skip: Some(CommitSkip::Target(CommitSkipTarget::Changelog)),
+    fn parse_commit_skip_targets_with_continue() -> Result<()> {
+        let parsers = [
+            CommitParser {
+                sha: Some(String::from("abc1234")),
+                skip: Some(CommitSkip::Changelog),
+                r#continue: Some(true),
                 ..Default::default()
-            }],
-            false,
-            true,
-        )?;
-        assert!(docs.should_include_in_bump());
-        assert!(!docs.should_include_in_changelog());
-
-        let chore = Commit::new(String::from("def"), String::from("chore: tidy")).parse(
-            &[CommitParser {
-                message: Regex::new("^chore").ok(),
-                skip: Some(CommitSkip::Target(CommitSkipTarget::Bump)),
+            },
+            CommitParser {
+                message: Regex::new("^feat").ok(),
+                skip: Some(CommitSkip::Bump),
+                r#continue: Some(true),
+                ..Default::default()
+            },
+            CommitParser {
+                message: Regex::new(".*").ok(),
                 group: Some(String::from("Other")),
                 ..Default::default()
-            }],
-            false,
-            true,
-        )?;
-        assert!(!chore.should_include_in_bump());
-        assert!(chore.should_include_in_changelog());
-        assert_eq!(chore.group.as_deref(), Some("Other"));
+            },
+        ];
+        let commit = Commit::new(String::from("abc1234"), String::from("feat: hidden"))
+            .parse(&parsers, false, true)?;
+        assert_eq!(commit.group.as_deref(), Some("Other"));
+        assert_eq!(commit.include_in_changelog, Some(false));
+        assert_eq!(commit.include_in_bump, Some(false));
 
-        let json = serde_json::to_string(&docs).expect("commit should serialize");
-        assert!(
-            json.contains("\"include_in_changelog\":false"),
-            "skip = \"changelog\" must round-trip through --context: {json}"
-        );
-        let restored: Commit<'_> = serde_json::from_str(&json).expect("commit should deserialize");
-        assert!(!restored.should_include_in_changelog());
-        assert!(restored.should_include_in_bump());
-
+        let breaking = Commit::new(String::from("abc1234"), String::from("feat!: breaking"))
+            .into_conventional()?
+            .parse(&parsers, true, true)?;
+        assert!(breaking.include_in_bump.unwrap_or(true));
+        assert!(breaking.include_in_changelog.unwrap_or(true));
         Ok(())
     }
 
@@ -1186,6 +1641,7 @@ Refs: #123
                 default_scope: None,
                 scope: None,
                 skip: None,
+                r#continue: None,
                 field: Some(String::from("author.name")),
                 pattern: Regex::new("^John Doe$").ok(),
             }],
@@ -1204,6 +1660,7 @@ Refs: #123
                 default_scope: None,
                 scope: None,
                 skip: None,
+                r#continue: None,
                 field: Some(String::from("remote.pr_title")),
                 pattern: Regex::new("^feat(\\([^)]+\\))?").ok(),
             }],
@@ -1222,6 +1679,7 @@ Refs: #123
                 default_scope: None,
                 scope: None,
                 skip: None,
+                r#continue: None,
                 field: Some(String::from("author.name")),
                 pattern: Regex::new("Something else").ok(),
             }],

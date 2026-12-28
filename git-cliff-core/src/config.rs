@@ -65,10 +65,13 @@ pub struct Config {
 }
 
 /// Changelog configuration.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangelogConfig {
     /// Changelog header.
     pub header: Option<String>,
+    /// Marker written after a dynamic changelog header.
+    #[serde(default = "default_header_marker")]
+    pub header_marker: String,
     /// Changelog body, template.
     pub body: String,
     /// Changelog footer.
@@ -77,10 +80,37 @@ pub struct ChangelogConfig {
     pub trim: bool,
     /// Always render the body template.
     pub render_always: bool,
+    /// Format the rendered changelog as Markdown.
+    ///
+    /// Only takes effect when the output is Markdown (stdout or a `.md`
+    /// file). Defaults to `false`, in which case the output is left exactly
+    /// as the templates rendered it.
+    #[serde(default)]
+    pub format: bool,
     /// Changelog postprocessors.
     pub postprocessors: Vec<TextProcessor>,
     /// Output file path.
     pub output: Option<PathBuf>,
+}
+
+fn default_header_marker() -> String {
+    String::from("<!-- git-cliff: end of header -->")
+}
+
+impl Default for ChangelogConfig {
+    fn default() -> Self {
+        Self {
+            header: None,
+            header_marker: default_header_marker(),
+            body: String::new(),
+            footer: None,
+            trim: false,
+            render_always: false,
+            format: false,
+            postprocessors: Vec::new(),
+            output: None,
+        }
+    }
 }
 
 /// Git configuration
@@ -439,35 +469,30 @@ impl Bump {
     }
 }
 
-/// Skip behaviour for a matched [`CommitParser`].
-///
-/// `skip = true` drops the commit from processing entirely. Set `skip` to
-/// `"changelog"` or `"bump"` to omit the commit from one output while keeping
-/// it in the other. `skip = false` is a no-op (same as omitting `skip`).
+/// Skip all processing or exclude a matching commit from one output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(rename_all = "lowercase", try_from = "config::Value")]
 pub enum CommitSkip {
-    /// `skip = true` drops the commit; `skip = false` keeps it.
-    Flag(bool),
-    /// Skip only one output (`"changelog"` or `"bump"`).
-    Target(CommitSkipTarget),
-}
-
-impl CommitSkip {
-    /// Whether this parser drops the commit from processing entirely.
-    pub fn is_all(&self) -> bool {
-        matches!(self, Self::Flag(true))
-    }
-}
-
-/// Output to skip without dropping the commit from processing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CommitSkipTarget {
-    /// Omit from changelog output; keep for version bump and `filter_commits`.
+    /// Omit from changelog output.
     Changelog,
-    /// Omit from version bump; keep in the changelog.
+    /// Omit from automatic version bumping.
     Bump,
+    /// Drop the commit entirely if true.
+    #[serde(untagged)]
+    Flag(bool),
+}
+
+impl TryFrom<config::Value> for CommitSkip {
+    type Error = config::ConfigError;
+
+    fn try_from(value: config::Value) -> std::result::Result<Self, Self::Error> {
+        match &value.kind {
+            config::ValueKind::String(s) if s == "changelog" => Ok(Self::Changelog),
+            config::ValueKind::String(s) if s == "bump" => Ok(Self::Bump),
+            // Keep the config crate's existing boolean conversions.
+            _ => value.into_bool().map(Self::Flag),
+        }
+    }
 }
 
 /// Parser for grouping commits.
@@ -496,6 +521,9 @@ pub struct CommitParser {
     /// - `"changelog"`: omit from changelog output; keep for version bump.
     /// - `"bump"`: omit from version bump; keep in the changelog.
     pub skip: Option<CommitSkip>,
+    /// Whether to keep parsing with the following parsers after this one
+    /// matches, letting a commit be processed by multiple parsers in order.
+    pub r#continue: Option<bool>,
     /// Field name of the commit to match the regex against.
     pub field: Option<String>,
     /// Regex for matching the field value.
@@ -520,10 +548,10 @@ impl TextProcessor {
     pub fn replace(&self, rendered: &mut String, command_envs: Vec<(&str, &str)>) -> Result<()> {
         if let Some(text) = &self.replace {
             *rendered = self.pattern.replace_all(rendered, text).to_string();
-        } else if let Some(command) = &self.replace_command {
-            if self.pattern.is_match(rendered) {
-                *rendered = command::run(command, Some(rendered.clone()), command_envs)?;
-            }
+        } else if let Some(command) = &self.replace_command &&
+            self.pattern.is_match(rendered)
+        {
+            *rendered = command::run(command, Some(rendered.clone()), command_envs)?;
         }
         Ok(())
     }
@@ -558,24 +586,57 @@ impl Config {
 
     /// Parses the config file and returns the values.
     pub fn load(path: &Path) -> Result<Config> {
+        Self::load_with_style(path, None)
+    }
+
+    /// Loads the config file and applies the chosen changelog style, if any.
+    pub fn load_with_style(path: &Path, style: Option<&str>) -> Result<Config> {
         if MANIFEST_INFO
             .iter()
-            .any(|v| path.file_name() == v.path.file_name())
+            .any(|v| path.file_name() == v.path.file_name()) &&
+            let Some(contents) = Self::read_from_manifest()?
         {
-            if let Some(contents) = Self::read_from_manifest()? {
-                return contents.parse();
-            }
+            return Self::parse_with_style(&contents, style);
         }
 
-        // Adding sources one after another overwrites the previous values.
-        // Thus adding the default config initializes the config with default values.
-        let default_config_str = EmbeddedConfig::get_config()?;
-        Ok(config::Config::builder()
-            .add_source(config::File::from_str(
-                &default_config_str,
-                config::FileFormat::Toml,
-            ))
-            .add_source(config::File::from(path))
+        Self::from_source(config::File::from(path), style)
+    }
+
+    /// Parses TOML and applies the chosen changelog style, if any.
+    pub fn parse_with_style(contents: &str, style: Option<&str>) -> Result<Config> {
+        Self::from_source(
+            config::File::from_str(contents, config::FileFormat::Toml),
+            style,
+        )
+    }
+
+    fn from_source(
+        source: impl config::Source + Send + Sync + 'static,
+        style: Option<&str>,
+    ) -> Result<Config> {
+        let defaults = EmbeddedConfig::get_config()?;
+        let mut builder = config::Config::builder()
+            .add_source(config::File::from_str(&defaults, config::FileFormat::Toml))
+            .add_source(source);
+        if let Some(name) = style {
+            let base = builder.build()?;
+            let fields = base
+                .get_table("changelog")?
+                .remove(name)
+                .and_then(|value| value.into_table().ok())
+                .ok_or_else(|| {
+                    error::Error::ArgumentError(format!("unknown changelog style `{name}`"))
+                })?;
+            let selected = config::Config::builder()
+                .set_override("changelog", fields)?
+                .build()?;
+            builder = config::Config::builder()
+                .add_source(base)
+                .add_source(selected);
+        }
+
+        // Environment overrides still take precedence over the selected style.
+        Ok(builder
             .add_source(config::Environment::with_prefix("GIT_CLIFF").separator("__"))
             .build()?
             .try_deserialize()?)
@@ -589,7 +650,7 @@ impl Config {
         // cannot panic - see https://github.com/lunacookies/etcetera/issues/42
         let strategy = choose_base_strategy()
             .expect("cannot determine current OS's default strategy (layout)");
-        for supported_path in [
+        let supported_path = [
             strategy.config_dir().join("git-cliff").join(DEFAULT_CONFIG),
             // paths for backwards compatibility
             #[cfg(target_os = "macos")]
@@ -599,17 +660,13 @@ impl Config {
                 .join("Library/Application Support/git-cliff")
                 .join(DEFAULT_CONFIG),
         ]
-        .iter()
+        .into_iter()
+        .find(|path| path.exists())?;
+        #[allow(clippy::unnecessary_debug_formatting)]
         {
-            if supported_path.exists() {
-                #[allow(clippy::unnecessary_debug_formatting)]
-                {
-                    tracing::debug!("Using configuration file from: {supported_path:?}");
-                }
-                return Some(supported_path.clone());
-            }
+            tracing::debug!("Using configuration file from: {supported_path:?}");
         }
-        None
+        Some(supported_path)
     }
 
     /// Returns the first valid configuration file found in `dir`.
@@ -633,20 +690,45 @@ impl Config {
             return Ok(true);
         }
 
+        self.templates_contain_variable(statistics::TEMPLATE_VARIABLES)
+    }
+
+    /// Returns whether the short commit ID is used by a changelog template or
+    /// commit parser.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a changelog template cannot be parsed.
+    pub fn uses_commit_short_id(&self) -> Result<bool> {
+        if self
+            .git
+            .commit_parsers
+            .iter()
+            .any(|parser| parser.field.as_deref() == Some("short_id"))
+        {
+            return Ok(true);
+        }
+
+        self.templates_contain_variable(&["commit.short_id"])
+    }
+
+    /// Returns whether the body, header or footer template contains one of
+    /// the given variables.
+    fn templates_contain_variable(&self, variables: &[&str]) -> Result<bool> {
         let trim = self.changelog.trim;
         let body_template = Template::new("body", self.changelog.body.clone(), trim)?;
-        if body_template.contains_variable(statistics::TEMPLATE_VARIABLES) {
+        if body_template.contains_variable(variables) {
             return Ok(true);
         }
         if let Some(header) = &self.changelog.header {
             let header_template = Template::new("header", header.clone(), trim)?;
-            if header_template.contains_variable(statistics::TEMPLATE_VARIABLES) {
+            if header_template.contains_variable(variables) {
                 return Ok(true);
             }
         }
         if let Some(footer) = &self.changelog.footer {
             let footer_template = Template::new("footer", footer.clone(), trim)?;
-            if footer_template.contains_variable(statistics::TEMPLATE_VARIABLES) {
+            if footer_template.contains_variable(variables) {
                 return Ok(true);
             }
         }
@@ -659,20 +741,7 @@ impl FromStr for Config {
 
     /// Parses the config file from string and returns the values.
     fn from_str(contents: &str) -> Result<Self> {
-        // Adding sources one after another overwrites the previous values.
-        // Thus adding the default config initializes the config with default
-        // values.
-        let default_config_str = EmbeddedConfig::get_config()?;
-
-        Ok(config::Config::builder()
-            .add_source(config::File::from_str(
-                &default_config_str,
-                config::FileFormat::Toml,
-            ))
-            .add_source(config::File::from_str(contents, config::FileFormat::Toml))
-            .add_source(config::Environment::with_prefix("GIT_CLIFF").separator("__"))
-            .build()?
-            .try_deserialize()?)
+        Self::parse_with_style(contents, None)
     }
 }
 
@@ -735,6 +804,21 @@ mod test {
         assert!(!Remote::new("test", "").is_set());
         assert!(!Remote::new("", "").is_set());
         assert_eq!(Duration::from_secs(30), remote1.http_timeout);
+    }
+
+    #[test]
+    fn parse_changelog_header_marker() -> Result<()> {
+        let config: Config = r#"
+            [changelog]
+            header_marker = "<!-- custom header boundary -->"
+        "#
+        .parse()?;
+
+        assert_eq!(
+            "<!-- custom header boundary -->",
+            config.changelog.header_marker
+        );
+        Ok(())
     }
 
     #[test]
@@ -812,33 +896,52 @@ mod test {
     }
 
     #[test]
+    fn detects_commit_short_id_usage() -> Result<()> {
+        let mut config = EmbeddedConfig::parse()?;
+        assert!(!config.uses_commit_short_id()?);
+
+        config.changelog.body =
+            String::from("{% for commit in commits %}{{ commit.short_id }}{% endfor %}");
+        assert!(config.uses_commit_short_id()?);
+
+        config.changelog.body = String::from("{{ version }}");
+        config.git.commit_parsers = vec![CommitParser {
+            field: Some(String::from("short_id")),
+            ..Default::default()
+        }];
+        assert!(config.uses_commit_short_id()?);
+
+        Ok(())
+    }
+
+    #[test]
     fn parse_commit_parser_skip_targets() -> Result<()> {
         let config = Config::from_str(
             r#"
-                [changelog]
-                body = "test"
-                [[git.commit_parsers]]
-                message = "^docs"
-                skip = "changelog"
-                [[git.commit_parsers]]
-                message = "^chore"
-                skip = "bump"
-                [[git.commit_parsers]]
-                message = "^revert"
-                skip = true
+            [git]
+            commit_parsers = [
+                { message = "^docs", skip = "changelog" },
+                { message = "^feat", skip = "bump" },
+                { message = "^revert", skip = true },
+                { message = "^fix", skip = false },
+                { message = "^chore", skip = "true" },
+            ]
             "#,
         )?;
-        assert_eq!(
-            config.git.commit_parsers[0].skip,
-            Some(CommitSkip::Target(CommitSkipTarget::Changelog))
-        );
-        assert_eq!(
-            config.git.commit_parsers[1].skip,
-            Some(CommitSkip::Target(CommitSkipTarget::Bump))
-        );
-        assert_eq!(
-            config.git.commit_parsers[2].skip,
-            Some(CommitSkip::Flag(true))
+        let parsers = &config.git.commit_parsers;
+        assert_eq!(parsers[0].skip, Some(CommitSkip::Changelog));
+        assert_eq!(parsers[1].skip, Some(CommitSkip::Bump));
+        assert_eq!(parsers[2].skip, Some(CommitSkip::Flag(true)));
+        assert_eq!(parsers[3].skip, Some(CommitSkip::Flag(false)));
+        assert_eq!(parsers[4].skip, Some(CommitSkip::Flag(true)));
+        assert_eq!(serde_json::to_string(&parsers[0].skip)?, r#""changelog""#);
+        assert_eq!(serde_json::to_string(&parsers[3].skip)?, "false");
+        assert!(
+            Config::from_str(
+                r#"[git]
+            commit_parsers = [{ message = ".*", skip = "unknown" }]"#
+            )
+            .is_err()
         );
         Ok(())
     }

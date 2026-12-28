@@ -130,6 +130,58 @@ With the configuration above, lines are parsed as conventional commits and uncon
 If `filter_unconventional = false`, every line will be processed as an unconventional commit, resulting in each line of
 a commit being treated as a changelog entry.
 
+:::note
+
+Without [`processing_order`](#processing_order), **git-cliff** applies parsers to the full message before splitting it. A skipped or unmatched commit is discarded before its body lines are checked.
+
+<details>
+  <summary>To filter each line separately:</summary>
+
+To filter each line separately, put `split_commits` before `commit_parsers`:
+
+```toml
+[git]
+conventional_commits = false
+filter_unconventional = false
+split_commits = true
+filter_commits = true
+commit_parsers = [
+    { message = "^fix:", group = "Fixed" },
+]
+processing_order = [
+    "commit_preprocessors",
+    "split_commits",
+    "conventional_commits",
+    "commit_parsers",
+    "link_parsers",
+]
+```
+
+Given this message, the configuration keeps only the two `fix:` lines in the `Fixed` group:
+
+```text
+Unconventional commit
+
+fix: first line of the commit body
+bugfix: not a matching line
+fix: second line of the commit body
+```
+
+The resulting changelog excerpt is:
+
+```markdown
+## [unreleased]
+
+### Fixed
+
+- Fix: first line of the commit body
+- Fix: second line of the commit body
+```
+
+</details>
+
+:::
+
 ### processing_order
 
 Defines a custom commit processing pipeline.
@@ -144,7 +196,7 @@ Supported step names:
 - [`commit_parsers`](#commit_parsers)
 - [`link_parsers`](#link_parsers)
 
-The default processing order is:
+The default processing order (split-before-parsing pipeline) is:
 
 ```toml
 [git]
@@ -238,6 +290,8 @@ Examples:
   - Skip a specific commit by using its SHA1.
 - `{ sha = "f6f2472bdf0bbb5f9fcaf2d72c1fa9f98f772bb2", group = "Stuff" }`
   - Set the group of the commit by using its SHA1.
+- `{ sha = "f6f2472", group = "Stuff" }`
+  - SHAs can be abbreviated (at least 4 characters). An abbreviated SHA that matches more than one commit is an error.
 - `{ field = "author.name", pattern = "John Doe", group = "John's stuff" }`
   - If the author's name attribute of the commit matches the pattern "John Doe" (as a regex), override the scope with "John's stuff".
   - All values that are part of the commit context can be used. Nested fields can be accessed via the [dot notation](https://keats.github.io/tera/#dot-notation). Some commonly used ones are:
@@ -249,6 +303,22 @@ Examples:
     - `committer.name`
   - `body` is a special field which contains the body of a conventional commit, if applicable.
   - Be aware that all fields are converted to JSON strings before they are parsed by the given regex, especially when dealing with arrays.
+
+Set `continue = true` to apply following parsers to the same commit:
+
+```toml
+[git]
+commit_parsers = [
+  { footer = "^Component:Billing$", scope = "billing", continue = true },
+  { message = "^feat", group = "Features" },
+]
+```
+
+Both string targets count as a match for `filter_commits` and keep the commit in the release statistics and `--context`.
+With `continue = true`, later matching parsers can set the group or scope without undoing an earlier skip.
+If both string targets match, the commit contributes to neither output. A matching `skip = true` still drops the commit immediately.
+To skip individual lines of a multiline commit, put `split_commits` before `commit_parsers` in [`processing_order`](#processing_order).
+For releases with hidden entries, `previous.commits` also uses the filtered, split lines.
 
 ### protect_breaking_commits
 
@@ -361,6 +431,8 @@ Examples:
   - Extract mentions of IETF RFCs and generate URLs linking to them. It also rewrites the text as "ietf-rfc...".
 
 These extracted links can be used in the [template](/docs/templating/context) with `commit.links` variable.
+
+Link parsers run on the full commit message, including the body and footers. See [Link the issues a commit closes](/docs/tips-and-tricks#link-the-issues-a-commit-closes) for an example.
 
 ### limit_commits
 
