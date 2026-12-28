@@ -1746,8 +1746,8 @@ mod test {
         config.changelog.header = None;
         config.changelog.footer = None;
         config.changelog.body = String::from(
-            "{% if previous %}{% for c in previous.commits %}{{ c.message }}{% endfor %}{% endif \
-             %}",
+            "{% if previous %}{% for c in previous.commits %}{{ c.message }}{% endfor %}/{% for c \
+             in previous.submodule_commits.lib %}{{ c.message }}{% endfor %}{% endif %}",
         );
         config.git.split_commits = true;
         config.git.processing_order = Some(vec![
@@ -1769,6 +1769,10 @@ mod test {
                 ),
                 Commit::new(String::from("bbb2222"), String::from("docs: also hidden")),
             ],
+            submodule_commits: HashMap::from([(String::from("lib"), vec![Commit::new(
+                String::from("ccc3333"),
+                String::from("docs: hidden\nfix: library"),
+            )])]),
             ..Default::default()
         };
         let current = Release {
@@ -1777,7 +1781,7 @@ mod test {
             ..Default::default()
         };
         let changelog = Changelog::new(vec![previous, current], config, None)?;
-        assert_eq!(changelog.render()?, "visible");
+        assert_eq!(changelog.render()?, "visible/library");
         Ok(())
     }
 

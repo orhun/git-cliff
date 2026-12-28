@@ -1030,6 +1030,38 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::serial]
+    fn skip_commit_takes_precedence_over_a_targeted_skip() -> Result<()> {
+        use clap::Parser;
+
+        let dir = TempDir::with_prefix("git-cliff-")?;
+        let repo = git2::Repository::init(dir.path())?;
+        let author = git2::Signature::now("Test Author", "test@example.com")?;
+        let tree = repo.find_tree(repo.index()?.write_tree()?)?;
+        let skip = repo.commit(Some("HEAD"), &author, &author, "feat: skip", &tree, &[])?;
+        let keep = repo.commit(Some("HEAD"), &author, &author, "feat: keep", &tree, &[
+            &repo.find_commit(skip)?,
+        ])?;
+        let config = dir.path().join("cliff.toml");
+        fs::write(
+            &config,
+            "[git]\ncommit_parsers = [{ message = '^feat', skip = 'bump' }]",
+        )?;
+
+        let mut args =
+            Opt::try_parse_from(["git-cliff", "--offline", "--skip-commit", &skip.to_string()])
+                .expect("valid arguments");
+        args.config = Some(config);
+        args.repository = Some(vec![dir.path().to_owned()]);
+        let changelog = run(args)?;
+        let commits = &changelog.releases[0].commits;
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].id, keep.to_string());
+        assert_eq!(commits[0].include_in_bump, Some(false));
+        Ok(())
+    }
+
+    #[test]
     fn workdir_include_pattern_is_repo_relative_with_forward_slashes() -> Result<()> {
         let root = TempDir::with_prefix("git-cliff-")?;
         let workdir = root.path().join("sub").join("dir");
