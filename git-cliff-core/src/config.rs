@@ -469,6 +469,32 @@ impl Bump {
     }
 }
 
+/// Skip all processing or exclude a matching commit from one output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", try_from = "config::Value")]
+pub enum CommitSkip {
+    /// Omit from changelog output.
+    Changelog,
+    /// Omit from automatic version bumping.
+    Bump,
+    /// Drop the commit entirely if true.
+    #[serde(untagged)]
+    Flag(bool),
+}
+
+impl TryFrom<config::Value> for CommitSkip {
+    type Error = config::ConfigError;
+
+    fn try_from(value: config::Value) -> std::result::Result<Self, Self::Error> {
+        match &value.kind {
+            config::ValueKind::String(s) if s == "changelog" => Ok(Self::Changelog),
+            config::ValueKind::String(s) if s == "bump" => Ok(Self::Bump),
+            // Keep the config crate's existing boolean conversions.
+            _ => value.into_bool().map(Self::Flag),
+        }
+    }
+}
+
 /// Parser for grouping commits.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct CommitParser {
@@ -489,8 +515,12 @@ pub struct CommitParser {
     pub default_scope: Option<String>,
     /// Commit scope for overriding the default scope.
     pub scope: Option<String>,
-    /// Whether to skip this commit group.
-    pub skip: Option<bool>,
+    /// Skip behaviour for a matched commit.
+    ///
+    /// - `true`: drop the commit from processing (changelog, bump, statistics).
+    /// - `"changelog"`: omit from changelog output; keep for version bump.
+    /// - `"bump"`: omit from version bump; keep in the changelog.
+    pub skip: Option<CommitSkip>,
     /// Whether to keep parsing with the following parsers after this one
     /// matches, letting a commit be processed by multiple parsers in order.
     pub r#continue: Option<bool>,
@@ -881,6 +911,38 @@ mod test {
         }];
         assert!(config.uses_commit_short_id()?);
 
+        Ok(())
+    }
+
+    #[test]
+    fn parse_commit_parser_skip_targets() -> Result<()> {
+        let config = Config::from_str(
+            r#"
+            [git]
+            commit_parsers = [
+                { message = "^docs", skip = "changelog" },
+                { message = "^feat", skip = "bump" },
+                { message = "^revert", skip = true },
+                { message = "^fix", skip = false },
+                { message = "^chore", skip = "true" },
+            ]
+            "#,
+        )?;
+        let parsers = &config.git.commit_parsers;
+        assert_eq!(parsers[0].skip, Some(CommitSkip::Changelog));
+        assert_eq!(parsers[1].skip, Some(CommitSkip::Bump));
+        assert_eq!(parsers[2].skip, Some(CommitSkip::Flag(true)));
+        assert_eq!(parsers[3].skip, Some(CommitSkip::Flag(false)));
+        assert_eq!(parsers[4].skip, Some(CommitSkip::Flag(true)));
+        assert_eq!(serde_json::to_string(&parsers[0].skip)?, r#""changelog""#);
+        assert_eq!(serde_json::to_string(&parsers[3].skip)?, "false");
+        assert!(
+            Config::from_str(
+                r#"[git]
+            commit_parsers = [{ message = ".*", skip = "unknown" }]"#
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

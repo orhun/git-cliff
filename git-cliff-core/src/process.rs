@@ -227,7 +227,10 @@ impl<'cfg, 'sum> CommitProcessor<'cfg, 'sum> {
         tracing::debug!("Verifying that no commits are unmatched by commit parsers");
         let mut unmatched_count = 0;
         commits.iter().for_each(|commit| {
-            let is_unmatched = commit.group.is_none();
+            // A targeted skip also matches a commit without assigning a group.
+            let is_unmatched = commit.group.is_none() &&
+                commit.include_in_bump.is_none() &&
+                commit.include_in_changelog.is_none();
             if is_unmatched {
                 tracing::error!(
                     "Commit {id} was not matched by any commit parser:\n{message}",
@@ -264,7 +267,7 @@ mod test {
     use regex::Regex;
 
     use super::*;
-    use crate::config::{CommitParser, ProcessingStep};
+    use crate::config::{CommitParser, CommitSkip, ProcessingStep};
 
     #[test]
     fn list_keeps_legacy_behavior_when_order_is_unset() -> Result<()> {
@@ -286,7 +289,7 @@ mod test {
                     group: None,
                     default_scope: None,
                     scope: None,
-                    skip: Some(true),
+                    skip: Some(CommitSkip::Flag(true)),
                     r#continue: None,
                     field: None,
                     pattern: None,
@@ -340,7 +343,7 @@ mod test {
                     group: None,
                     default_scope: None,
                     scope: None,
-                    skip: Some(true),
+                    skip: Some(CommitSkip::Flag(true)),
                     r#continue: None,
                     field: None,
                     pattern: None,

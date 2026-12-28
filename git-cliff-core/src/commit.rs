@@ -8,7 +8,7 @@ use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::Value;
 
-use crate::config::{CommitParser, GitConfig, LinkParser, TextProcessor};
+use crate::config::{CommitParser, CommitSkip, GitConfig, LinkParser, TextProcessor};
 use crate::error::{Error as AppError, Result};
 
 /// Regular expression for matching SHA1 and a following commit message
@@ -177,6 +177,10 @@ pub struct Commit<'a> {
     /// In fact, it is pre-processed by [`Commit::preprocess`], and only be
     /// generated when serializing into `context` the first time.
     pub raw_message: Option<String>,
+    /// Include in version calculations unless a parser sets `skip = "bump"`.
+    pub include_in_bump: Option<bool>,
+    /// Include in rendered commit lists unless a parser sets `skip = "changelog"`.
+    pub include_in_changelog: Option<bool>,
 }
 
 impl From<String> for Commit<'_> {
@@ -321,14 +325,23 @@ impl Commit<'_> {
         Ok(self)
     }
 
-    /// States if the commit is skipped in the provided `CommitParser`.
-    ///
-    /// Returns `false` if `protect_breaking_commits` is enabled in the config
-    /// and the commit is breaking, or the parser's `skip` field is None or
-    /// `false`. Returns `true` otherwise.
-    fn skip_commit(&self, parser: &CommitParser, protect_breaking: bool) -> bool {
-        parser.skip.unwrap_or(false) &&
-            !(self.conv.as_ref().is_some_and(ConventionalCommit::breaking) && protect_breaking)
+    /// Apply the skip rule only after all of this parser's conditions matched.
+    fn apply_parser_skip(&mut self, parser: &CommitParser, protect_breaking: bool) -> Result<()> {
+        let protected =
+            protect_breaking && self.conv.as_ref().is_some_and(ConventionalCommit::breaking);
+        match parser.skip {
+            Some(CommitSkip::Flag(true)) if !protected => {
+                return Err(AppError::GroupError(String::from("Skipping commit")));
+            }
+            Some(CommitSkip::Changelog) => {
+                self.include_in_changelog = Some(protected);
+            }
+            Some(CommitSkip::Bump) => {
+                self.include_in_bump = Some(protected);
+            }
+            Some(CommitSkip::Flag(_)) | None => {}
+        }
+        Ok(())
     }
 
     /// Parses the commit using [`CommitParser`]s.
@@ -448,24 +461,19 @@ impl Commit<'_> {
                     }
                 }
             }
+            if regex_checks.is_empty() && parser.sha.is_none() {
+                continue 'parsers;
+            }
+            self.apply_parser_skip(parser, protect_breaking)?;
             if regex_checks.is_empty() {
-                if parser.sha.is_none() {
-                    continue 'parsers;
+                self.group = parser.group.clone().or(self.group);
+                self.scope = parser.scope.clone().or(self.scope);
+                self.default_scope = parser.default_scope.clone().or(self.default_scope);
+                if parser.r#continue.unwrap_or(false) {
+                    matched = true;
+                    continue;
                 }
-                if self.skip_commit(parser, protect_breaking) {
-                    return Err(AppError::GroupError(String::from("Skipping commit")));
-                } else {
-                    self.group = parser.group.clone().or(self.group);
-                    self.scope = parser.scope.clone().or(self.scope);
-                    self.default_scope = parser.default_scope.clone().or(self.default_scope);
-                    if parser.r#continue.unwrap_or(false) {
-                        matched = true;
-                        continue;
-                    }
-                    return Ok(self);
-                }
-            } else if self.skip_commit(parser, protect_breaking) {
-                return Err(AppError::GroupError(String::from("Skipping commit")));
+                return Ok(self);
             } else {
                 let regex_replace = |mut value: String| {
                     for (regex, text) in &regex_checks {
@@ -581,7 +589,7 @@ impl Serialize for Commit<'_> {
             }
         }
 
-        let mut commit = serializer.serialize_struct("Commit", 22)?;
+        let mut commit = serializer.serialize_struct("Commit", 24)?;
         commit.serialize_field("id", &self.id)?;
         commit.serialize_field("short_id", &self.short_id)?;
         if let Some(conv) = &self.conv {
@@ -630,6 +638,12 @@ impl Serialize for Commit<'_> {
         commit.serialize_field("azure_devops", &self.azure_devops)?;
         if let Some(remote) = &self.remote {
             commit.serialize_field("remote", remote)?;
+        }
+        if self.include_in_bump.is_some() {
+            commit.serialize_field("include_in_bump", &self.include_in_bump)?;
+        }
+        if self.include_in_changelog.is_some() {
+            commit.serialize_field("include_in_changelog", &self.include_in_changelog)?;
         }
         commit.serialize_field("raw_message", &self.raw_message())?;
         commit.end()
@@ -1547,7 +1561,7 @@ Refs: #123
                 group: None,
                 default_scope: None,
                 scope: None,
-                skip: Some(true),
+                skip: Some(CommitSkip::Flag(true)),
                 r#continue: None,
                 field: None,
                 pattern: None,
@@ -1557,8 +1571,43 @@ Refs: #123
         );
         assert!(
             parsed_commit.is_err(),
-            "Expected error when parsing with `skip: Some(true)`, but got Ok"
+            "Expected error when parsing with `skip = true`, but got Ok"
         );
+    }
+
+    #[test]
+    fn parse_commit_skip_targets_with_continue() -> Result<()> {
+        let parsers = [
+            CommitParser {
+                sha: Some(String::from("abc1234")),
+                skip: Some(CommitSkip::Changelog),
+                r#continue: Some(true),
+                ..Default::default()
+            },
+            CommitParser {
+                message: Regex::new("^feat").ok(),
+                skip: Some(CommitSkip::Bump),
+                r#continue: Some(true),
+                ..Default::default()
+            },
+            CommitParser {
+                message: Regex::new(".*").ok(),
+                group: Some(String::from("Other")),
+                ..Default::default()
+            },
+        ];
+        let commit = Commit::new(String::from("abc1234"), String::from("feat: hidden"))
+            .parse(&parsers, false, true)?;
+        assert_eq!(commit.group.as_deref(), Some("Other"));
+        assert_eq!(commit.include_in_changelog, Some(false));
+        assert_eq!(commit.include_in_bump, Some(false));
+
+        let breaking = Commit::new(String::from("abc1234"), String::from("feat!: breaking"))
+            .into_conventional()?
+            .parse(&parsers, true, true)?;
+        assert!(breaking.include_in_bump.unwrap_or(true));
+        assert!(breaking.include_in_changelog.unwrap_or(true));
+        Ok(())
     }
 
     #[test]

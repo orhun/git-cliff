@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -652,10 +653,47 @@ impl<'a> Changelog<'a> {
         let postprocessors = self.config.changelog.postprocessors.clone();
         let mut output = String::new();
 
+        // Keep the originals for version calculations, statistics and --context.
+        // Borrow the release list unless a parser actually hid a commit.
+        let mut releases = Cow::Borrowed(&self.releases);
+        let affected: HashMap<_, _> = self
+            .releases
+            .iter()
+            .filter(|release| {
+                release
+                    .commits
+                    .iter()
+                    .chain(release.submodule_commits.values().flatten())
+                    .any(|commit| commit.include_in_changelog == Some(false))
+            })
+            .map(|release| ((&release.repository, &release.version), release))
+            .collect();
+        if !affected.is_empty() {
+            let visible =
+                |commit: &crate::commit::Commit| commit.include_in_changelog.unwrap_or(true);
+            for release in releases.to_mut() {
+                release.retain_commits(visible);
+                // The CLI snapshots the previous release before parsing. Reuse
+                // its parsed lists because split lines can share a commit ID.
+                if let Some(previous) = &mut release.previous {
+                    if previous.version.is_some() &&
+                        let Some(parsed) =
+                            affected.get(&(&previous.repository, &previous.version))
+                    {
+                        previous.commits.clone_from(&parsed.commits);
+                        previous
+                            .submodule_commits
+                            .clone_from(&parsed.submodule_commits);
+                    }
+                    previous.retain_commits(visible);
+                }
+            }
+        }
+
         if let Some(header_template) = &self.header_template {
             output.push_str(&header_template.render(
                 &Releases {
-                    releases: &self.releases,
+                    releases: &releases,
                 },
                 Some(&self.additional_context),
                 &postprocessors,
@@ -668,7 +706,7 @@ impl<'a> Changelog<'a> {
             }
         }
 
-        for release in &self.releases {
+        for release in releases.iter() {
             output.push_str(&self.body_template.render(
                 &release,
                 Some(&self.additional_context),
@@ -679,7 +717,7 @@ impl<'a> Changelog<'a> {
         if let Some(footer_template) = &self.footer_template {
             output.push_str(&footer_template.render(
                 &Releases {
-                    releases: &self.releases,
+                    releases: &releases,
                 },
                 Some(&self.additional_context),
                 &postprocessors,
@@ -831,8 +869,8 @@ mod test {
     use super::*;
     use crate::commit::{Commit, Signature};
     use crate::config::{
-        Bump, ChangelogConfig, CommitParser, GitConfig, LinkParser, Remote, RemoteConfig,
-        TextProcessor,
+        Bump, ChangelogConfig, CommitParser, CommitSkip, GitConfig, LinkParser, Remote,
+        RemoteConfig, TextProcessor,
     };
     use crate::embed::BuiltinConfig;
 
@@ -963,7 +1001,7 @@ mod test {
                         group: None,
                         default_scope: None,
                         scope: None,
-                        skip: Some(true),
+                        skip: Some(CommitSkip::Flag(true)),
                         r#continue: None,
                         field: None,
                         pattern: None,
@@ -976,7 +1014,7 @@ mod test {
                         group: None,
                         default_scope: None,
                         scope: None,
-                        skip: Some(true),
+                        skip: Some(CommitSkip::Flag(true)),
                         r#continue: None,
                         field: None,
                         pattern: None,
@@ -989,7 +1027,7 @@ mod test {
                         group: None,
                         default_scope: None,
                         scope: None,
-                        skip: Some(true),
+                        skip: Some(CommitSkip::Flag(true)),
                         r#continue: None,
                         field: None,
                         pattern: None,
@@ -1639,6 +1677,115 @@ mod test {
     }
 
     #[test]
+    fn skip_changelog_and_bump_independently() -> Result<()> {
+        use std::str::FromStr;
+        let mut config = Config::from_str(
+            r#"
+            [git]
+            filter_commits = true
+            fail_on_unmatched_commit = true
+            commit_parsers = [
+                { message = "^docs", skip = "changelog" },
+                { message = "^feat", skip = "bump" },
+                { message = "^revert", skip = true },
+            ]
+            "#,
+        )?;
+        config.changelog.trim = false;
+        let counts = "{% for r in releases %}{{ r.commits | length }} main, {{ \
+                      r.submodule_commits.sub | length }} sub{% endfor %}";
+        config.changelog.header = Some(format!("header: {counts}"));
+        config.changelog.footer = Some(format!("footer: {counts}"));
+        config.changelog.header_marker.clear();
+        config.changelog.body =
+            String::from("{{ commits.0.id }} {{ submodule_commits.sub.0.id }}\n");
+        let commits = vec![
+            Commit::new(String::from("aaa1111"), String::from("docs: maintenance")),
+            Commit::new(String::from("bbb2222"), String::from("feat: visible")),
+            Commit::new(String::from("ccc3333"), String::from("revert: dropped")),
+        ];
+        let release = Release {
+            submodule_commits: HashMap::from([(String::from("sub"), commits.clone())]),
+            commits,
+            previous: Some(Box::new(Release {
+                version: Some(String::from("1.0.0")),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+
+        let mut changelog = Changelog::new(vec![release], config, None)?;
+        let mut context = Vec::new();
+        changelog.write_context(&mut context)?;
+        let mut restored =
+            Changelog::from_context(&mut context.as_slice(), changelog.config.clone())?;
+        for log in [&mut changelog, &mut restored] {
+            assert_eq!(log.bump_version()?.as_deref(), Some("1.0.1"));
+            assert_eq!(
+                log.render()?,
+                "header: 1 main, 1 sub\nbbb2222 bbb2222\nfooter: 1 main, 1 sub\n"
+            );
+            assert_eq!(log.releases[0].commits.len(), 2);
+            assert_eq!(log.releases[0].submodule_commits["sub"].len(), 2);
+            assert_eq!(
+                log.releases[0]
+                    .statistics
+                    .as_ref()
+                    .expect("statistics")
+                    .commit_count,
+                2
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn skip_changelog_keeps_visible_lines_in_previous() -> Result<()> {
+        use crate::config::ProcessingStep;
+        let (mut config, _) = get_test_data();
+        config.changelog.header = None;
+        config.changelog.footer = None;
+        config.changelog.body = String::from(
+            "{% if previous %}{% for c in previous.commits %}{{ c.message }}{% endfor %}/{% for c \
+             in previous.submodule_commits.lib %}{{ c.message }}{% endfor %}{% endif %}",
+        );
+        config.git.split_commits = true;
+        config.git.processing_order = Some(vec![
+            ProcessingStep::SplitCommits,
+            ProcessingStep::ConventionalCommits,
+            ProcessingStep::CommitParsers,
+        ]);
+        config.git.commit_parsers = vec![CommitParser {
+            message: Regex::new("^docs").ok(),
+            skip: Some(CommitSkip::Changelog),
+            ..Default::default()
+        }];
+        let previous = Release {
+            version: Some(String::from("1.0.0")),
+            commits: vec![
+                Commit::new(
+                    String::from("aaa1111"),
+                    String::from("docs: hidden\nfeat: visible"),
+                ),
+                Commit::new(String::from("bbb2222"), String::from("docs: also hidden")),
+            ],
+            submodule_commits: HashMap::from([(String::from("lib"), vec![Commit::new(
+                String::from("ccc3333"),
+                String::from("docs: hidden\nfix: library"),
+            )])]),
+            ..Default::default()
+        };
+        let current = Release {
+            commits: vec![Commit::from(String::from("fix: current"))],
+            previous: Some(Box::new(previous.clone())),
+            ..Default::default()
+        };
+        let changelog = Changelog::new(vec![previous, current], config, None)?;
+        assert_eq!(changelog.render()?, "visible/library");
+        Ok(())
+    }
+
+    #[test]
     fn changelog_generator_render_always() -> Result<()> {
         let (mut config, mut releases) = get_test_data();
         config.changelog.render_always = true;
@@ -1714,7 +1861,7 @@ mod test {
             .iter_mut()
             .filter(|p| p.footer.is_some())
         {
-            parser.skip = Some(true);
+            parser.skip = Some(CommitSkip::Flag(true));
         }
 
         releases[0].commits.push(Commit {

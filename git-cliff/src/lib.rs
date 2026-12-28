@@ -23,7 +23,7 @@ use args::{BumpOption, Opt, Sort, Strip};
 use clap::ValueEnum;
 use git_cliff_core::changelog::Changelog;
 use git_cliff_core::commit::{Commit, CommitStatistics, Range};
-use git_cliff_core::config::{CommitParser, Config};
+use git_cliff_core::config::{CommitParser, CommitSkip, Config};
 use git_cliff_core::embed::{BuiltinConfig, EmbeddedConfig};
 use git_cliff_core::error::{Error, Result};
 use git_cliff_core::release::Release;
@@ -910,7 +910,7 @@ pub fn run_with_changelog_modifier<'a>(
             for sha1 in skip_list {
                 config.git.commit_parsers.insert(0, CommitParser {
                     sha: Some(sha1.clone()),
-                    skip: Some(true),
+                    skip: Some(CommitSkip::Flag(true)),
                     ..Default::default()
                 });
             }
@@ -1028,6 +1028,38 @@ mod tests {
     use temp_dir::TempDir;
 
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn skip_commit_takes_precedence_over_a_targeted_skip() -> Result<()> {
+        use clap::Parser;
+
+        let dir = TempDir::with_prefix("git-cliff-")?;
+        let repo = git2::Repository::init(dir.path())?;
+        let author = git2::Signature::now("Test Author", "test@example.com")?;
+        let tree = repo.find_tree(repo.index()?.write_tree()?)?;
+        let skip = repo.commit(Some("HEAD"), &author, &author, "feat: skip", &tree, &[])?;
+        let keep = repo.commit(Some("HEAD"), &author, &author, "feat: keep", &tree, &[
+            &repo.find_commit(skip)?,
+        ])?;
+        let config = dir.path().join("cliff.toml");
+        fs::write(
+            &config,
+            "[git]\ncommit_parsers = [{ message = '^feat', skip = 'bump' }]",
+        )?;
+
+        let mut args =
+            Opt::try_parse_from(["git-cliff", "--offline", "--skip-commit", &skip.to_string()])
+                .expect("valid arguments");
+        args.config = Some(config);
+        args.repository = Some(vec![dir.path().to_owned()]);
+        let changelog = run(args)?;
+        let commits = &changelog.releases[0].commits;
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].id, keep.to_string());
+        assert_eq!(commits[0].include_in_bump, Some(false));
+        Ok(())
+    }
 
     #[test]
     fn workdir_include_pattern_is_repo_relative_with_forward_slashes() -> Result<()> {
