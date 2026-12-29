@@ -163,7 +163,7 @@ impl BitbucketClient {
         );
 
         if let Some(ref_name) = ref_name {
-            url.push_str(&format!("&include={ref_name}"));
+            url.push_str(&format!("&include={}", urlencoding::encode(ref_name)));
         }
 
         url
@@ -320,5 +320,24 @@ mod test {
         .expect("failed to deserialize pull request");
 
         assert_eq!(None, pull_request.author());
+    }
+
+    #[test]
+    fn commits_url_encodes_ref_name() {
+        let remote = Remote {
+            owner: String::from("orhun"),
+            repo: String::from("git-cliff"),
+            ..Default::default()
+        };
+        let url = BitbucketClient::commits_url(
+            "https://api.bitbucket.org/2.0/repositories",
+            &remote,
+            Some("release/v1.0+build&tag#1"),
+            1,
+        );
+        assert_eq!(
+            "https://api.bitbucket.org/2.0/repositories/orhun/git-cliff/commits?pagelen=100&page=1&include=release%2Fv1.0%2Bbuild%26tag%231",
+            url
+        );
     }
 }
