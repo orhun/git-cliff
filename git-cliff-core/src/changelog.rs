@@ -234,10 +234,10 @@ impl<'a> Changelog<'a> {
                     .and_then(|release| release.version.as_ref()) ==
                     Some(skipped_tag)
             }) {
-                if let Some(previous_release) = self.releases.get_mut(release_index + 1) {
+                if let Some(previous_release) = self.releases.get(release_index + 1) {
+                    let mut previous_release = previous_release.clone();
                     previous_release.previous = None;
-                    self.releases[release_index].previous =
-                        Some(Box::new(previous_release.clone()));
+                    self.releases[release_index].previous = Some(Box::new(previous_release));
                 } else if release_index == self.releases.len() - 1 {
                     self.releases[release_index].previous = None;
                 }
@@ -2174,6 +2174,85 @@ chore(deps): fix broken deps
             str::from_utf8(&out).unwrap_or_default()
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn process_releases_relinking_skipped_tags_preserves_surviving_previous() -> Result<()> {
+        let (mut config, _) = get_test_data();
+        config.git.skip_tags = Regex::new("^v(2|4)\\.0\\.0$").ok();
+        config.git.filter_commits = false;
+
+        fn make_release(ver: &str, prev: Option<Release<'static>>) -> Release<'static> {
+            Release {
+                version: Some(ver.to_string()),
+                commits: vec![Commit::new(
+                    format!("id-{ver}"),
+                    format!("feat: release {ver}"),
+                )],
+                previous: prev.map(Box::new),
+                ..Release::default()
+            }
+        }
+
+        let r1 = make_release("v1.0.0", None);
+        let r2 = make_release("v2.0.0", Some(r1.clone()));
+        let r3 = make_release("v3.0.0", Some(r2.clone()));
+        let r4 = make_release("v4.0.0", Some(r3.clone()));
+        let r5 = make_release("v5.0.0", Some(r4.clone()));
+
+        let changelog = Changelog::new(vec![r1, r2, r3, r4, r5], config, None)?;
+        let versions: Vec<_> = changelog
+            .releases
+            .iter()
+            .map(|r| {
+                (
+                    r.version.as_deref(),
+                    r.previous.as_ref().and_then(|p| p.version.as_deref()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            versions,
+            vec![
+                (Some("v5.0.0"), Some("v3.0.0")),
+                (Some("v3.0.0"), Some("v1.0.0")),
+                (Some("v1.0.0"), None),
+            ]
+        );
+        assert!(changelog.releases[0]
+            .previous
+            .as_ref()
+            .and_then(|p| p.previous.as_ref())
+            .is_none());
+
+        let (mut config_consec, _) = get_test_data();
+        config_consec.git.skip_tags = Regex::new("^v(3|4)\\.0\\.0$").ok();
+        config_consec.git.filter_commits = false;
+        let r1 = make_release("v1.0.0", None);
+        let r2 = make_release("v2.0.0", Some(r1.clone()));
+        let r3 = make_release("v3.0.0", Some(r2.clone()));
+        let r4 = make_release("v4.0.0", Some(r3.clone()));
+        let r5 = make_release("v5.0.0", Some(r4.clone()));
+        let changelog_consec = Changelog::new(vec![r1, r2, r3, r4, r5], config_consec, None)?;
+        let versions_consec: Vec<_> = changelog_consec
+            .releases
+            .iter()
+            .map(|r| {
+                (
+                    r.version.as_deref(),
+                    r.previous.as_ref().and_then(|p| p.version.as_deref()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            versions_consec,
+            vec![
+                (Some("v5.0.0"), Some("v2.0.0")),
+                (Some("v2.0.0"), Some("v1.0.0")),
+                (Some("v1.0.0"), None),
+            ]
+        );
         Ok(())
     }
 }
