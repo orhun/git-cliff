@@ -699,6 +699,9 @@ impl Repository {
 }
 
 fn find_remote(url: &str) -> Result<Remote> {
+    // Git accepts remote URLs with trailing slashes (e.g. `https://host/owner/repo/`), which would
+    // otherwise end up as an empty last path segment.
+    let url = url.trim_end_matches('/');
     url_path_segments(url).or_else(|err| {
         if url.contains('@') && url.contains(':') && url.contains('/') {
             ssh_path_segments(url)
@@ -840,6 +843,23 @@ mod test {
         let remote = find_remote(url)?;
         assert_eq!(remote.owner, "bob", "match owner");
         assert_eq!(remote.repo, "magic", "match repo");
+        Ok(())
+    }
+
+    #[test]
+    fn url_repo_owner_with_trailing_slash() -> Result<()> {
+        for url in [
+            "https://hostname.com/bob/magic/",
+            "https://hostname.com/bob/magic.git/",
+            "https://hostname.com/bob/magic//",
+            "ssh://git@hostname.com/bob/magic.git/",
+            "git@hostname.com:bob/magic/",
+            "git@hostname.com:bob/magic.git/",
+        ] {
+            let remote = find_remote(url)?;
+            assert_eq!(remote.owner, "bob", "match owner for {url}");
+            assert_eq!(remote.repo, "magic", "match repo for {url}");
+        }
         Ok(())
     }
 
