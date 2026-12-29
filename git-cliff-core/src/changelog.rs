@@ -2212,19 +2212,18 @@ chore(deps): fix broken deps
                 )
             })
             .collect();
-        assert_eq!(
-            versions,
-            vec![
-                (Some("v5.0.0"), Some("v3.0.0")),
-                (Some("v3.0.0"), Some("v1.0.0")),
-                (Some("v1.0.0"), None),
-            ]
+        assert_eq!(versions, vec![
+            (Some("v5.0.0"), Some("v3.0.0")),
+            (Some("v3.0.0"), Some("v1.0.0")),
+            (Some("v1.0.0"), None),
+        ]);
+        assert!(
+            changelog.releases[0]
+                .previous
+                .as_ref()
+                .and_then(|p| p.previous.as_ref())
+                .is_none()
         );
-        assert!(changelog.releases[0]
-            .previous
-            .as_ref()
-            .and_then(|p| p.previous.as_ref())
-            .is_none());
 
         let (mut config_consec, _) = get_test_data();
         config_consec.git.skip_tags = Regex::new("^v(3|4)\\.0\\.0$").ok();
@@ -2245,14 +2244,11 @@ chore(deps): fix broken deps
                 )
             })
             .collect();
-        assert_eq!(
-            versions_consec,
-            vec![
-                (Some("v5.0.0"), Some("v2.0.0")),
-                (Some("v2.0.0"), Some("v1.0.0")),
-                (Some("v1.0.0"), None),
-            ]
-        );
+        assert_eq!(versions_consec, vec![
+            (Some("v5.0.0"), Some("v2.0.0")),
+            (Some("v2.0.0"), Some("v1.0.0")),
+            (Some("v1.0.0"), None),
+        ]);
         Ok(())
     }
 }
