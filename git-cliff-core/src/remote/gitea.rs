@@ -129,7 +129,7 @@ impl GiteaClient {
         );
 
         if let Some(ref_name) = ref_name {
-            url.push_str(&format!("&sha={ref_name}"));
+            url.push_str(&format!("&sha={}", urlencoding::encode(ref_name)));
         }
 
         url
@@ -284,5 +284,24 @@ mod test {
         .expect("failed to deserialize pull request");
 
         assert_eq!(None, pull_request.author());
+    }
+
+    #[test]
+    fn commits_url_encodes_ref_name() {
+        let remote = Remote {
+            owner: String::from("orhun"),
+            repo: String::from("git-cliff"),
+            ..Default::default()
+        };
+        let url = GiteaClient::commits_url(
+            "https://codeberg.org",
+            &remote,
+            Some("release/v1.0+build&tag#1"),
+            1,
+        );
+        assert_eq!(
+            "https://codeberg.org/api/v1/repos/orhun/git-cliff/commits?limit=100&page=1&sha=release%2Fv1.0%2Bbuild%26tag%231",
+            url
+        );
     }
 }

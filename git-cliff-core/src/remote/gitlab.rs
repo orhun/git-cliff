@@ -214,7 +214,7 @@ impl GitLabClient {
         );
 
         if let Some(ref_name) = ref_name {
-            url.push_str(&format!("&ref_name={ref_name}"));
+            url.push_str(&format!("&ref_name={}", urlencoding::encode(ref_name)));
         }
 
         url
@@ -420,5 +420,19 @@ mod test {
         .expect("failed to deserialize merge request");
 
         assert_eq!(None, merge_request.author());
+    }
+
+    #[test]
+    fn commits_url_encodes_ref_name() {
+        let url = GitLabClient::commits_url(
+            42,
+            "https://gitlab.test.com/api/v4",
+            Some("release/v1.0+build&tag#1"),
+            1,
+        );
+        assert_eq!(
+            "https://gitlab.test.com/api/v4/projects/42/repository/commits?per_page=100&page=1&ref_name=release%2Fv1.0%2Bbuild%26tag%231",
+            url
+        );
     }
 }
