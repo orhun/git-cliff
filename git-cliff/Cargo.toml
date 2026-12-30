@@ -29,7 +29,7 @@ integrations = ["github", "gitlab", "gitea", "bitbucket", "azure_devops"]
 # inform about new releases
 update-informer = ["dep:update-informer"]
 # enable remote repository integration
-remote = ["dep:reqwest"]
+remote = ["dep:reqwest", "git-cliff-core/remote"]
 # enable GitHub integration
 github = ["remote", "git-cliff-core/github"]
 # enable GitLab integration
