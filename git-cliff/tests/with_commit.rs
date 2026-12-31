@@ -27,7 +27,8 @@ fn repository() -> Result<TempDir, Box<dyn std::error::Error>> {
     let mut index = repo.index()?;
     let tree = repo.find_tree(index.write_tree()?)?;
     let author = Signature::now("Test Author", "test@example.com")?;
-    repo.commit(Some("HEAD"), &author, &author, "feat: add wheel", &tree, &[])?;
+    repo.commit(Some("HEAD"), &author, &author, "feat: add wheel", &tree, &[
+    ])?;
     std::fs::write(dir.path().join("cliff.toml"), CONFIG)?;
     Ok(dir)
 }
@@ -75,19 +76,14 @@ fn with_commit_lands_in_tag_release() -> Result<(), Box<dyn std::error::Error>> 
         .split("## [v1.0.0]")
         .nth(1)
         .expect("changelog must contain a v1.0.0 release");
-    let unreleased = out
-        .split("## [unreleased]")
-        .nth(1)
-        .unwrap_or_default();
+    let unreleased = out.split("## [unreleased]").nth(1).unwrap_or_default();
     assert!(
         tagged.contains("chore(release): Release v1.0.0"),
-        "--with-commit message must be part of the --tag release\n\
-         changelog:\n{out}"
+        "--with-commit message must be part of the --tag release\nchangelog:\n{out}"
     );
     assert!(
         !unreleased.contains("chore(release): Release v1.0.0"),
-        "--with-commit message must not leak into unreleased\n\
-         changelog:\n{out}"
+        "--with-commit message must not leak into unreleased\nchangelog:\n{out}"
     );
     Ok(())
 }
@@ -109,8 +105,8 @@ fn with_commit_stays_unreleased_without_tag() -> Result<(), Box<dyn std::error::
     let unreleased = out.split("## [unreleased]").nth(1).unwrap_or_default();
     assert!(
         unreleased.contains("feat: unreleased work"),
-        "--with-commit message must be part of unreleased when no --tag is given\n\
-         changelog:\n{out}"
+        "--with-commit message must be part of unreleased when no --tag is \
+         given\nchangelog:\n{out}"
     );
     Ok(())
 }
