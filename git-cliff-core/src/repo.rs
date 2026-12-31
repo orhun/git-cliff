@@ -561,7 +561,9 @@ impl Repository {
         topo_order: bool,
         use_branch_tags: bool,
     ) -> Result<IndexMap<String, Tag>> {
-        let mut tags: Vec<(Commit, Tag)> = Vec::new();
+        // (sort key, commit, tag) — annotated tags sort by tagger time so a
+        // tag created later on an older commit is the latest one.
+        let mut tags: Vec<(i64, Commit, Tag)> = Vec::new();
         let tag_names = self.inner.tag_names(None)?;
         let head_commit = self.inner.head()?.peel_to_commit()?;
         for name in tag_names
@@ -577,7 +579,7 @@ impl Repository {
                     continue;
                 }
 
-                tags.push((commit, Tag {
+                tags.push((commit.time().seconds(), commit, Tag {
                     name,
                     message: None,
                 }));
@@ -591,7 +593,11 @@ impl Repository {
                     if use_branch_tags && !self.should_include_tag(&head_commit, &commit)? {
                         continue;
                     }
-                    tags.push((commit, Tag {
+                    let tag_time = tag
+                        .tagger()
+                        .map(|signature| signature.when().seconds())
+                        .unwrap_or_else(|| commit.time().seconds());
+                    tags.push((tag_time, commit, Tag {
                         name: tag.name().map(String::from).unwrap_or(name),
                         message: tag
                             .message()
@@ -603,11 +609,11 @@ impl Repository {
             }
         }
         if !topo_order {
-            tags.sort_by_key(|a| a.0.time().seconds());
+            tags.sort_by_key(|a| a.0);
         }
         Ok(tags
             .into_iter()
-            .map(|(a, b)| (a.id().to_string(), b))
+            .map(|(_, a, b)| (a.id().to_string(), b))
             .collect())
     }
 
@@ -953,6 +959,70 @@ mod test {
                 .expect("nested tag should resolve to commit")
                 .name,
             "v1.0.0-stable"
+        );
+        Ok(())
+    }
+
+    /// Annotated tags must sort by tagger signature time, so a tag created
+    /// later on an older commit is the "latest" tag (#1325).
+    #[test]
+    fn git_tags_sorted_by_tagger_time() -> Result<()> {
+        fn git(dir: &Path, args: &[&str], date: &str) {
+            let output = Command::new("git")
+                .args(args)
+                .env("GIT_AUTHOR_DATE", date)
+                .env("GIT_COMMITTER_DATE", date)
+                .current_dir(dir)
+                .output()
+                .expect("failed to execute git");
+            assert!(output.status.success(), "git {args:?} failed {output:?}");
+        }
+
+        let (repo, temp_dir) = create_temp_repo();
+        let path = temp_dir.path();
+
+        std::fs::write(path.join("a.txt"), "a").expect("failed to write file");
+        git(path, &["add", "."], "2026-01-01T00:00:00 +0000");
+        git(
+            path,
+            &["commit", "--no-gpg-sign", "-m", "feat: a"],
+            "2026-01-01T00:00:00 +0000",
+        );
+        std::fs::write(path.join("b.txt"), "b").expect("failed to write file");
+        git(path, &["add", "."], "2026-01-03T00:00:00 +0000");
+        git(
+            path,
+            &["commit", "--no-gpg-sign", "-m", "feat: b"],
+            "2026-01-03T00:00:00 +0000",
+        );
+
+        // Normal release tag on the newer commit.
+        git(
+            path,
+            &["tag", "-a", "v1.0.0", "--no-sign", "-m", "release"],
+            "2026-01-04T00:00:00 +0000",
+        );
+        // Backport tag created later on the older commit.
+        git(
+            path,
+            &[
+                "tag",
+                "-a",
+                "v1.0.1",
+                "--no-sign",
+                "-m",
+                "backport",
+                "HEAD~1",
+            ],
+            "2026-02-01T00:00:00 +0000",
+        );
+
+        let tags = repo.tags(&None, false, false)?;
+        let names: Vec<&str> = tags.values().map(|tag| tag.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["v1.0.0", "v1.0.1"],
+            "annotated tags must sort by tagger time, not commit time"
         );
         Ok(())
     }
