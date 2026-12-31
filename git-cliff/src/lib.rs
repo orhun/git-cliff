@@ -109,15 +109,13 @@ fn determine_commit_range(
             }
         }
     } else if commit_range.is_none() &&
-        let Some(tag_limit) = config.git.limit_tags.filter(|limit| *limit > 0)
+        let Some(tag_limit) = config.git.limit_tags.filter(|limit| *limit > 0) &&
+        tag_limit < tags.len()
     {
-        let tag_index = tags.len().saturating_sub(tag_limit);
+        // Ranges exclude their starting tag, so begin at the release before the window.
+        let tag_index = tags.len() - tag_limit - 1;
         if let (Some((tag1, _)), Some((tag2, _))) = (tags.get_index(tag_index), tags.last()) {
-            if tag1 == tag2 {
-                commit_range = Some(tag2.to_owned());
-            } else {
-                commit_range = Some(format!("{tag1}..{tag2}"));
-            }
+            commit_range = Some(format!("{tag1}..{tag2}"));
         }
     }
 
@@ -1024,6 +1022,7 @@ pub fn write_changelog<W: io::Write>(
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
     use pretty_assertions::assert_eq;
     use temp_dir::TempDir;
 
@@ -1047,6 +1046,79 @@ mod tests {
     fn workdir_include_pattern_is_none_for_repo_root() -> Result<()> {
         let root = TempDir::with_prefix("git-cliff-")?;
         assert_eq!(None, workdir_include_pattern(root.path(), root.path())?);
+        Ok(())
+    }
+
+    #[test]
+    fn limit_tags_selects_the_latest_n_releases() -> Result<()> {
+        let dir = TempDir::with_prefix("git-cliff-limit-tags-")?;
+        {
+            let repo = git2::Repository::init(dir.path())?;
+            let head_ref = repo
+                .find_reference("HEAD")?
+                .symbolic_target()?
+                .expect("HEAD should point to a branch")
+                .to_string();
+            let tree = repo.find_tree(repo.treebuilder(None)?.write()?)?;
+            let mut parents = Vec::new();
+            for i in 1_i64..=4 {
+                let time = git2::Time::new(1_767_225_600 + i * 86_400, 0);
+                let signature = git2::Signature::new("tester", "tester@example.com", &time)?;
+                let oid = {
+                    let parent_refs: Vec<&git2::Commit> = parents.iter().collect();
+                    repo.commit(
+                        None,
+                        &signature,
+                        &signature,
+                        &format!("feat: change {i}"),
+                        &tree,
+                        &parent_refs,
+                    )?
+                };
+                repo.reference(&head_ref, oid, true, "update branch")?;
+                parents.push(repo.find_commit(oid)?);
+                let object = repo.find_object(oid, None)?;
+                repo.tag_lightweight(&format!("v{i}"), &object, false)?;
+            }
+        }
+
+        let config_path = dir.path().join("cliff.toml");
+        fs::write(
+            &config_path,
+            "[changelog]\nbody = \"{% if version %}{{ version }}{% endif \
+             %}\"\n\n[git]\ntag_pattern = \"^v\"\n",
+        )?;
+
+        let versions_for = |limit: usize| -> Result<Vec<String>> {
+            let args = Opt::try_parse_from([
+                "git-cliff",
+                "--repository",
+                dir.path().to_str().unwrap(),
+                "--config",
+                config_path.to_str().unwrap(),
+                "--limit-tags",
+                &limit.to_string(),
+            ])
+            .expect("arguments should parse");
+            let changelog = run(args)?;
+            Ok(changelog
+                .releases
+                .iter()
+                .filter_map(|release| release.version.clone())
+                .collect())
+        };
+
+        let all = vec!["v4", "v3", "v2", "v1"];
+        for (limit, expected) in [
+            (0, all.clone()),
+            (1, vec!["v4"]),
+            (2, vec!["v4", "v3"]),
+            (3, vec!["v4", "v3", "v2"]),
+            (4, all.clone()),
+            (9, all),
+        ] {
+            assert_eq!(versions_for(limit)?, expected, "limit_tags = {limit}");
+        }
         Ok(())
     }
 }
