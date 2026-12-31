@@ -515,10 +515,20 @@ fn process_repository<'a>(
     }
 
     // Add custom commit messages to the latest release.
+    //
+    // With `--tag`, the tagged release is closed before a fresh unreleased
+    // release is appended, so the messages belong to the tagged release and
+    // not to that trailing empty one.
     if let Some(custom_commits) = &args.with_commit {
-        releases
-            .last_mut()
-            .unwrap()
+        let target_index = if args.tag.is_some() {
+            releases
+                .iter()
+                .rposition(|release| release.version.is_some())
+                .unwrap_or(releases.len() - 1)
+        } else {
+            releases.len() - 1
+        };
+        releases[target_index]
             .commits
             .extend(custom_commits.iter().cloned().map(Commit::from));
     }
