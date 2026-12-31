@@ -207,3 +207,52 @@ pub fn init() -> Result<()> {
         .try_init()
         .map_err(|e| Error::LoggerError(e.to_string()))
 }
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn lerp_interpolates_between_components() {
+        assert_eq!(140, lerp(140, 230, 0.0));
+        assert_eq!(185, lerp(140, 230, 0.5));
+        assert_eq!(230, lerp(140, 230, 1.0));
+        assert_eq!(175, lerp(210, 140, 0.5));
+    }
+
+    #[test]
+    fn lerp_clamps_to_component_range() {
+        assert_eq!(0, lerp(0, 200, -1.0));
+        assert_eq!(255, lerp(0, 200, 2.0));
+    }
+
+    #[test]
+    fn padded_fills_up_to_width_without_truncating() {
+        let pad = |value, width| Padded { value, width }.to_string();
+        assert_eq!("WARN ", pad("WARN", 5));
+        assert_eq!("ERROR", pad("ERROR", 5));
+        assert_eq!("git_cliff", pad("git_cliff", 5));
+    }
+
+    // A single test on purpose: `MAX_MODULE_WIDTH` is global and tests run in
+    // parallel.
+    #[test]
+    fn max_target_width_only_grows() {
+        assert_eq!(3, max_target_width("abc"));
+        assert_eq!(9, max_target_width("git_cliff"));
+        assert_eq!(9, max_target_width("ab"));
+    }
+
+    #[test]
+    fn style_level_keeps_the_level_label() {
+        for (level, label) in [
+            (Level::ERROR, "ERROR"),
+            (Level::WARN, "WARN"),
+            (Level::INFO, "INFO"),
+            (Level::DEBUG, "DEBUG"),
+            (Level::TRACE, "TRACE"),
+        ] {
+            assert!(style_level(level).to_string().contains(label));
+        }
+    }
+}
