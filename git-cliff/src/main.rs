@@ -1,6 +1,5 @@
-use std::fs::File;
 use std::path::Path;
-use std::{env, io, process};
+use std::{env, fs, io, process};
 
 use clap::Parser;
 use git_cliff::args::Opt;
@@ -67,19 +66,26 @@ fn main() -> Result<()> {
     let output = args
         .output
         .clone()
-        .or(changelog.config.changelog.output.clone());
-    let out: Box<dyn io::Write> = if let Some(path) = &output {
-        if path == Path::new("-") {
-            Box::new(io::stdout())
-        } else {
-            Box::new(io::BufWriter::new(File::create(path)?))
-        }
-    } else {
-        Box::new(io::stdout())
-    };
+        .or(changelog.config.changelog.output.clone())
+        .filter(|path| path != Path::new("-"));
+
+    // The bumped version is always printed to stdout if the output is configured.
+    let prints_to_stdout = args.bumped_version && changelog.config.changelog.output.is_some();
 
     // Write the changelog.
-    let exit_code = match git_cliff::write_changelog(&args, changelog, out) {
+    let result = match output {
+        Some(path) if !prints_to_stdout => {
+            // Opening the file truncates it, so do that only after everything is rendered.
+            let mut contents = Vec::new();
+            let result = git_cliff::write_changelog(&args, changelog, &mut contents);
+            if result.is_ok() {
+                fs::write(path, contents)?;
+            }
+            result
+        }
+        _ => git_cliff::write_changelog(&args, changelog, io::stdout()),
+    };
+    let exit_code = match result {
         Ok(()) => 0,
         Err(e) => {
             tracing::error!("{e}");
