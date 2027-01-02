@@ -1,0 +1,7 @@
+dependencies:
+  - readers:
+      - config_path.rs
+      - file.rs
+      - lib.rs
+    inputs: []
+    reason: Runtime CLI file/path readers operating on caller-supplied paths or isolated TempDir test fixtures

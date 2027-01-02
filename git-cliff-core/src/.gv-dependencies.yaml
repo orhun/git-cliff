@@ -1,0 +1,24 @@
+dependencies:
+  - readers:
+      - embed.rs
+    inputs:
+      - //config/**
+      - //examples/**
+    kind: content
+    reason: RustEmbed compiles config/ and examples/ into EmbeddedConfig and BuiltinConfig; runtime fs reads target user-supplied templates_dir
+  - readers:
+      - config.rs
+    inputs:
+      - //config/cliff.toml
+    kind: content
+    reason: config::test::load reads config/cliff.toml from the repository root via CARGO_MANIFEST_DIR; runtime Config::load targets caller-supplied paths
+  - readers:
+      - repo.rs
+    inputs:
+      - //.git-blame-ignore-revs
+    kind: content
+    reason: filter_git_blame_ignore_revs reads .git-blame-ignore-revs from repo root; repo unit tests also inspect the real checkout's git history and tags in addition to TempDir fixtures
+  - readers:
+      - command.rs
+    inputs: []
+    reason: Runtime CLI/library command runner operating only on caller-supplied shell commands or TempDir fixtures

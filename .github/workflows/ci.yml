@@ -7,15 +7,88 @@ on:
       - main
       - staging # for bors
       - trying # for bors
+  workflow_dispatch:
   schedule:
     - cron: "0 0 * * 0"
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
-  pull-requests: write
+  contents: read
+  actions: read
+  checks: read
+  pull-requests: read
 
 jobs:
+  plan:
+    name: Evidence plan
+    runs-on: ubuntu-22.04
+    outputs:
+      lanes: ${{ steps.reuse.outputs.admitted-lanes }}
+      reused: ${{ steps.reuse.outputs.reused }}
+      receipts: ${{ steps.reuse.outputs.receipts }}
+      cargo-packages: ${{ steps.plan.outputs.cargo-packages }}
+      selection-base: ${{ steps.plan.outputs.selection-base }}
+      full: ${{ steps.mode.outputs.full }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+      - name: "PR evidence #${{ github.event.pull_request.number }} head ${{ github.event.pull_request.head.sha }}"
+        if: github.event_name == 'pull_request'
+        run: 'true'
+      - name: Determine full checkpoint mode
+        id: mode
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_VAL: ${{ github.ref }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] \
+            || [ "$EVENT_NAME" = "schedule" ] \
+            || [ "$GITHUB_REF_VAL" = "refs/heads/main" ] \
+            || [ "$GITHUB_REF_VAL" = "refs/heads/staging" ] \
+            || [ "$GITHUB_REF_VAL" = "refs/heads/trying" ] \
+            || [[ "$GITHUB_REF_VAL" == refs/tags/* ]]; then
+            echo "full=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "full=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Resolve previous failures for lane admission
+        id: prev
+        uses: gigaverse-app/ci-esta/actions/resolve-previous-failures@v1
+        with:
+          artifact-pattern: cargo-junit-*
+          junit-pattern: "**/junit*.xml"
+          test-files: nextest
+          output: ${{ runner.temp }}/previous-failures.txt
+      - name: Plan affected lanes
+        id: plan
+        uses: gigaverse-app/ci-esta/actions/plan-work@v1
+        with:
+          config: .github/ci-lanes.json
+          full: ${{ steps.mode.outputs.full == 'true' && 'true' || 'auto' }}
+          previous-failures: ${{ steps.prev.outputs.failures-file }}
+          install-cargo-selective: 'true'
+      - name: Resolve lane evidence
+        id: reuse
+        uses: gigaverse-app/ci-esta/actions/resolve-lane-evidence@v1
+        with:
+          planner-job: Evidence plan
+          allow-reuse: ${{ steps.mode.outputs.full != 'true' && steps.plan.outputs.selection-base != '' && 'true' || 'false' }}
+          planned-lanes: ${{ steps.plan.outputs.lanes }}
+          lanes: >-
+            {"check":"Check","rust_all":"Test suite","rust_no_default":"Test suite (--no-default-features)","benchmarks":"Benchmarks","doctest":"Doctests","clippy":"Lints","rustfmt":"Formatting","msrv":"Check Rust version","tarball":"Check NodeJS tarball","links":"Links","profiler":"Run profiler","nix":"Build Nix flake"}
+          lane-keys: >-
+            {"check":["check"],"rust":["rust_all","rust_no_default","doctest","benchmarks","profiler"],"lint":["clippy","rustfmt"],"msrv":["msrv"],"tarball":["tarball"],"links":["links"],"nix":["nix"]}
+
   check:
     name: Check
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || toJSON(fromJSON(needs.plan.outputs.lanes || '{}').check) != 'false') }}
     runs-on: ubuntu-22.04
     steps:
       - name: Install toolchain
@@ -24,16 +97,16 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+        with:
+          shared-key: rust-check
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check
-        uses: actions-rs/cargo@844f36862e911db73fe0815f00a4a2602c279505 # v1.0.3
-        with:
-          command: check
-          args: --locked --verbose
+        run: cargo check --locked ${{ fromJSON(needs.plan.outputs.cargo-packages || '{}').check || '--workspace' }} --verbose
       - name: Check without default features
-        uses: actions-rs/cargo@844f36862e911db73fe0815f00a4a2602c279505 # v1.0.3
-        with:
-          command: check
-          args: --locked --no-default-features --verbose
+        run: cargo check --locked --no-default-features ${{ fromJSON(needs.plan.outputs.cargo-packages || '{}').check || '--workspace' }} --verbose
+      - name: ${{ fromJSON(needs.plan.outputs.receipts || '{}').check || 'Uncached validation completed' }}
+        run: 'true'
 
   typos:
     name: Typos
@@ -46,35 +119,80 @@ jobs:
 
   test:
     name: Test suite
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || toJSON(fromJSON(needs.plan.outputs.lanes || '{}').rust) != 'false') }}
     runs-on: ubuntu-22.04
     steps:
       - name: Install toolchain
-        uses: dtolnay/rust-toolchain@b95584d8105b9ab200e15821fa671848cf2b7017 # nightly
+        uses: dtolnay/rust-toolchain@4305c38b25d97ef35a8ad1f985ccf2d2242004f2 # stable
       - name: Checkout
-        if: github.event_name != 'pull_request'
+        if: needs.plan.outputs.full == 'true' || needs.plan.outputs.selection-base == ''
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - name: Checkout
-        if: github.event_name == 'pull_request'
+      - name: Checkout (selective PR merge)
+        if: needs.plan.outputs.full != 'true' && needs.plan.outputs.selection-base != ''
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+        with:
+          shared-key: rust-test-all-features
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Resolve previous failures (--all-features)
+        id: prev
+        if: needs.plan.outputs.full != 'true' && needs.plan.outputs.selection-base != ''
+        uses: gigaverse-app/ci-esta/actions/resolve-previous-failures@v1
+        with:
+          artifact-pattern: cargo-junit-all-features-*
+          junit-pattern: "**/junit*.xml"
+          test-files: nextest
+          output: ${{ runner.temp }}/previous-failures.txt
+      - name: Run affected Cargo tests (--all-features)
+        id: cargo
+        if: needs.plan.outputs.full != 'true' && needs.plan.outputs.selection-base != ''
+        uses: gigaverse-app/ci-esta/actions/run-cargo-tests@v1
+        with:
+          base: ${{ needs.plan.outputs.selection-base }}
+          full: 'auto'
+          profile: ci
+          selector: auto
+          compile-scope: affected
+          install-cargo-selective: 'true'
+          cargo-args: '["--locked","--all-features"]'
+          doctests: 'false'
+          previous-failures: ${{ steps.prev.outputs.failures-file }}
+          output-directory: ${{ runner.temp }}/cargo-all-features
+      - name: Upload JUnit and execution evidence (--all-features)
+        if: always() && needs.plan.outputs.full != 'true' && needs.plan.outputs.selection-base != ''
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: cargo-junit-all-features-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/cargo-all-features/junit*.xml
+            ${{ runner.temp }}/cargo-all-features/cargo-execution.json
+          if-no-files-found: ignore
+      - name: Upload work selection evidence (--all-features)
+        if: always() && needs.plan.outputs.full != 'true' && needs.plan.outputs.selection-base != ''
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: cargo-work-selection-all-features-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cargo-all-features/ci-work-selection.json
+          if-no-files-found: ignore
       - name: Setup cargo-tarpaulin
+        if: needs.plan.outputs.full == 'true' || needs.plan.outputs.selection-base == ''
         uses: taiki-e/install-action@db542c1ee140717096741d8188a70ff7cb9efb87 # cargo-tarpaulin
-      - name: Run tests
-        run: |
-          cargo test --no-default-features \
-            -- --skip "repo::test::git_upstream_remote"
-      - name: Run tests
+      - name: Run full coverage test suite (--all-features)
+        if: needs.plan.outputs.full == 'true' || needs.plan.outputs.selection-base == ''
         run: |
           cargo tarpaulin --out xml --verbose --all-features \
             -- --skip "repo::test::git_upstream_remote"
       - name: Upload reports to codecov
-        if: github.actor != 'dependabot[bot]'
+        if: (needs.plan.outputs.full == 'true' || needs.plan.outputs.selection-base == '') && github.actor != 'dependabot[bot]'
         uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
         with:
           name: code-coverage-report
@@ -83,11 +201,78 @@ jobs:
           fail_ci_if_error: true
           verbose: true
           token: ${{ secrets.CODECOV_TOKEN }}
+      - name: ${{ fromJSON(needs.plan.outputs.receipts || '{}').rust_all || 'Uncached validation completed' }}
+        run: 'true'
+
+  test-no-default-features:
+    name: Test suite (--no-default-features)
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || toJSON(fromJSON(needs.plan.outputs.lanes || '{}').rust) != 'false') }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@4305c38b25d97ef35a8ad1f985ccf2d2242004f2 # stable
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+        with:
+          shared-key: rust-test-no-default-features
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Resolve previous failures (--no-default-features)
+        id: prev
+        uses: gigaverse-app/ci-esta/actions/resolve-previous-failures@v1
+        with:
+          artifact-pattern: cargo-junit-no-default-features-*
+          junit-pattern: "**/junit*.xml"
+          test-files: nextest
+          output: ${{ runner.temp }}/previous-failures.txt
+      - name: Run affected Cargo tests (--no-default-features)
+        id: cargo
+        uses: gigaverse-app/ci-esta/actions/run-cargo-tests@v1
+        with:
+          base: ${{ needs.plan.outputs.selection-base }}
+          full: ${{ needs.plan.outputs.full == 'true' && 'true' || 'auto' }}
+          profile: ci
+          selector: auto
+          compile-scope: affected
+          install-cargo-selective: 'true'
+          cargo-args: '["--locked","--no-default-features"]'
+          doctests: 'false'
+          previous-failures: ${{ steps.prev.outputs.failures-file }}
+          output-directory: ${{ runner.temp }}/cargo-no-default-features
+      - name: Upload JUnit and execution evidence (--no-default-features)
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: cargo-junit-no-default-features-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/cargo-no-default-features/junit*.xml
+            ${{ runner.temp }}/cargo-no-default-features/cargo-execution.json
+          if-no-files-found: ignore
+      - name: Upload work selection evidence (--no-default-features)
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: cargo-work-selection-no-default-features-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cargo-no-default-features/ci-work-selection.json
+          if-no-files-found: ignore
+      - name: ${{ fromJSON(needs.plan.outputs.receipts || '{}').rust_no_default || 'Uncached validation completed' }}
+        run: 'true'
 
   benchmarks:
     name: Benchmarks
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || toJSON(fromJSON(needs.plan.outputs.lanes || '{}').rust) != 'false') }}
     runs-on: ubuntu-22.04
     continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - name: Install toolchain
         uses: dtolnay/rust-toolchain@4305c38b25d97ef35a8ad1f985ccf2d2242004f2 # stable
@@ -98,6 +283,9 @@ jobs:
           fetch-depth: 0
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+        with:
+          shared-key: rust-benchmarks
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check whether the base branch has the benchmark targets
         id: benchmark-baseline
         if: github.event_name == 'pull_request'
@@ -135,9 +323,13 @@ jobs:
         run: >-
           cargo bench --locked -p git-cliff-core --bench changelog --
           --warm-up-time 1 --measurement-time 2 --sample-size 10
+      - name: ${{ fromJSON(needs.plan.outputs.receipts || '{}').benchmarks || 'Uncached validation completed' }}
+        run: 'true'
 
   clippy:
     name: Lints
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || toJSON(fromJSON(needs.plan.outputs.lanes || '{}').lint) != 'false') }}
     runs-on: ubuntu-22.04
     steps:
       - name: Install toolchain
@@ -148,25 +340,28 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+        with:
+          shared-key: rust-clippy
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check the lints
-        uses: actions-rs/cargo@844f36862e911db73fe0815f00a4a2602c279505 # v1.0.3
-        with:
-          # Lints are configured via CLI arguments to avoid confusion with Cargo.toml precedence.
-          command: clippy
-          args: --tests --verbose -- -D warnings
+        # Lints are configured via CLI arguments to avoid confusion with Cargo.toml precedence.
+        run: cargo clippy --locked --tests ${{ fromJSON(needs.plan.outputs.cargo-packages || '{}').lint || '--workspace' }} --verbose -- -D warnings
       - name: Check the pedantic lints
-        uses: actions-rs/cargo@844f36862e911db73fe0815f00a4a2602c279505 # v1.0.3
-        with:
-          # Lints are configured via CLI arguments to avoid confusion with Cargo.toml precedence.
-          command: clippy
-          args: >
-              --all-targets --verbose -- -W clippy::pedantic 
-              -A clippy::needless_for_each
-              -A clippy::redundant_else
-              -A clippy::format_push_string
+        # Lints are configured via CLI arguments to avoid confusion with Cargo.toml precedence.
+        run: >-
+          cargo clippy --locked --all-targets ${{ fromJSON(needs.plan.outputs.cargo-packages || '{}').lint || '--workspace' }} --verbose --
+          -W clippy::pedantic
+          -A clippy::needless_for_each
+          -A clippy::redundant_else
+          -A clippy::format_push_string
+      - name: ${{ fromJSON(needs.plan.outputs.receipts || '{}').clippy || 'Uncached validation completed' }}
+        run: 'true'
 
   rustfmt:
     name: Formatting
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || toJSON(fromJSON(needs.plan.outputs.lanes || '{}').lint) != 'false') }}
     runs-on: ubuntu-22.04
     steps:
       - name: Install toolchain
@@ -178,88 +373,152 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Check the formatting
         run: cargo +nightly fmt --all -- --check --verbose
+      - name: ${{ fromJSON(needs.plan.outputs.receipts || '{}').rustfmt || 'Uncached validation completed' }}
+        run: 'true'
 
   doctest:
     name: Doctests
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || toJSON(fromJSON(needs.plan.outputs.lanes || '{}').rust) != 'false') }}
     runs-on: ubuntu-22.04
     steps:
       - name: Install toolchain
-        uses: dtolnay/rust-toolchain@b95584d8105b9ab200e15821fa671848cf2b7017 # nightly
-        with:
-          components: rustfmt
+        uses: dtolnay/rust-toolchain@4305c38b25d97ef35a8ad1f985ccf2d2242004f2 # stable
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
-      - name: Check the formatting
-        uses: actions-rs/cargo@844f36862e911db73fe0815f00a4a2602c279505 # v1.0.3
         with:
-          command: test
-          args: --doc
+          shared-key: rust-doctest
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run doctests
+        run: cargo test --doc --locked ${{ fromJSON(needs.plan.outputs.cargo-packages || '{}').check || '--workspace' }}
+      - name: ${{ fromJSON(needs.plan.outputs.receipts || '{}').doctest || 'Uncached validation completed' }}
+        run: 'true'
 
   lychee:
     name: Links
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || toJSON(fromJSON(needs.plan.outputs.lanes || '{}').links) != 'false') }}
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - name: Check changed files
-        id: filter
-        if: github.event_name == 'pull_request'
-        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
-          filters: |
-            website:
-              - 'website/docs/**'
-              - 'website/blog/**'
-              - 'lychee.toml'
-              - '.lycheeignore'
-            root:
-              - '*.md'
-              - 'lychee.toml'
-              - '.lycheeignore'
+          fetch-depth: 0
+      - name: Determine changed link targets
+        id: scope
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SELECTION_BASE: ${{ needs.plan.outputs.selection-base }}
+          FULL_MODE: ${{ needs.plan.outputs.full }}
+        run: |
+          set -euo pipefail
+          full_web='website/docs/* website/blog/*'
+          full_root='*.md'
+          emit() {
+            {
+              echo "website_args=$1"
+              echo "root_args=$2"
+              echo "full_scope=$3"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          if [ "$EVENT_NAME" != "pull_request" ] || [ "$FULL_MODE" = "true" ] || [ -z "$SELECTION_BASE" ]; then
+            emit "$full_web" "$full_root" true
+          fi
+          diff_out=$(mktemp)
+          trap 'rm -f "$diff_out"' EXIT
+          git -c core.quotePath=false diff --no-renames --name-only -z "$SELECTION_BASE" HEAD > "$diff_out" || emit "$full_web" "$full_root" true
+          web_full=false root_full=false
+          web_files=() root_files=()
+          is_safe_path() {
+            local LC_ALL=C
+            [ -f "$1" ] && [[ "$1" != -* ]] && [[ "$1" != *$'\n'* ]] && [[ "$1" =~ ^[A-Za-z0-9._/@+-]+$ ]]
+          }
+          while IFS= read -r -d '' file; do
+            case "$file" in
+              "") continue ;;
+              lychee.toml|.lycheeignore|.github/workflows/ci.yml|.github/ci-lanes.json)
+                emit "$full_web" "$full_root" true ;;
+              website/docs/*|website/blog/*)
+                if is_safe_path "$file"; then web_files+=("$file"); else web_full=true; fi ;;
+              *.md)
+                if [[ "$file" != */* ]]; then
+                  if is_safe_path "$file"; then root_files+=("$file"); else root_full=true; fi
+                fi ;;
+            esac
+          done < "$diff_out"
+          web_args=$([ "$web_full" = true ] && echo "$full_web" || echo "${web_files[*]}")
+          root_args=$([ "$root_full" = true ] && echo "$full_root" || echo "${root_files[*]}")
+          if [ -z "$web_args" ] && [ -z "$root_args" ]; then emit "$full_web" "$full_root" true; fi
+          full_scope=false
+          if [ "$web_args" = "$full_web" ] && [ "$root_args" = "$full_root" ]; then full_scope=true; fi
+          emit "$web_args" "$root_args" "$full_scope"
       - name: Check website links
-        if: github.event_name != 'pull_request' || steps.filter.outputs.website == 'true'
+        if: steps.scope.outputs.website_args != ''
         uses: lycheeverse/lychee-action@8646ba30535128ac92d33dfc9133794bfdd9b411 # v2.8.0
         with:
-          args: >
+          args: >-
             -v
             --config lychee.toml
             --root-dir website
-            website/docs/* website/blog/*
+            ${{ steps.scope.outputs.website_args }}
           fail: true
           token: ${{ secrets.GITHUB_TOKEN }}
       - name: Check root markdown links
-        if: github.event_name != 'pull_request' || steps.filter.outputs.root == 'true'
+        if: ${{ !cancelled() && steps.scope.outputs.root_args != '' }}
         uses: lycheeverse/lychee-action@8646ba30535128ac92d33dfc9133794bfdd9b411 # v2.8.0
         with:
-          args: >
+          args: >-
             -v
             --config lychee.toml
-            *.md
+            ${{ steps.scope.outputs.root_args }}
           fail: true
           token: ${{ secrets.GITHUB_TOKEN }}
+      - name: ${{ fromJSON(needs.plan.outputs.receipts || '{}').links || 'Uncached validation completed' }}
+        if: steps.scope.outputs.full_scope == 'true'
+        run: 'true'
 
   msrv:
     name: Check Rust version
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || toJSON(fromJSON(needs.plan.outputs.lanes || '{}').msrv) != 'false') }}
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - name: Install cargo-binstall
-        uses: taiki-e/install-action@f45419ef14ff13c4459e1c4310c1ff046eff6b30 # cargo-binstall
-      - name: Install cargo-msrv
-        run: cargo binstall -y cargo-msrv
-      - name: Run cargo-msrv
+      - name: Install MSRV toolchain
+        uses: dtolnay/rust-toolchain@1.88.0
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+        with:
+          shared-key: rust-msrv
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Verify MSRV
+        # rust-toolchain.toml sets channel = "stable", which overrides dtolnay/rust-toolchain
+        # unless RUSTUP_TOOLCHAIN / +<version> is passed explicitly.
+        env:
+          RUSTUP_TOOLCHAIN: "1.88.0"
         shell: bash
         run: |
-          for package in "git-cliff" "git-cliff-core"; do
-            printf "Checking MSRV for $package..."
-            cargo msrv --output-format json --path "$package" verify | tail -n 1 | jq --exit-status '.success'
+          set -euo pipefail
+          rustc --version
+          rustc --version | grep -F "1.88.0"
+          for manifest in git-cliff/Cargo.toml git-cliff-core/Cargo.toml; do
+            grep -q 'rust-version = "1.88.0"' "$manifest"
           done
+          cargo +1.88.0 check ${{ fromJSON(needs.plan.outputs.cargo-packages || '{}').msrv || '--workspace' }} --locked
+      - name: ${{ fromJSON(needs.plan.outputs.receipts || '{}').msrv || 'Uncached validation completed' }}
+        run: 'true'
 
   tarball:
     name: Check NodeJS tarball
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || toJSON(fromJSON(needs.plan.outputs.lanes || '{}').tarball) != 'false') }}
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
@@ -299,9 +558,13 @@ jobs:
                   exit 1
               fi
           done
+      - name: ${{ fromJSON(needs.plan.outputs.receipts || '{}').tarball || 'Uncached validation completed' }}
+        run: 'true'
 
   profiler:
     name: Run profiler
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || toJSON(fromJSON(needs.plan.outputs.lanes || '{}').rust) != 'false') }}
     runs-on: ubuntu-22.04
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -314,6 +577,9 @@ jobs:
         uses: dtolnay/rust-toolchain@4305c38b25d97ef35a8ad1f985ccf2d2242004f2 # stable
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+        with:
+          shared-key: rust-profiler
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run profiler
         run: cargo run --profile bench --features profiler -- --no-exec
       - name: Upload report
@@ -321,17 +587,19 @@ jobs:
         with:
           name: git-cliff.${{ github.run_id }}-profiler-report
           path: git-cliff.**.flamegraph.svg
+      - name: ${{ fromJSON(needs.plan.outputs.receipts || '{}').profiler || 'Uncached validation completed' }}
+        run: 'true'
 
   nix-flake:
     name: Build Nix flake
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || toJSON(fromJSON(needs.plan.outputs.lanes || '{}').nix) != 'false') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
       - name: Install Nix
         uses: nixbuild/nix-quick-install-action@2c9db80fb984ceb1bcaa77cdda3fdf8cfba92035 # v34
-
       - name: Restore and cache Nix store
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
@@ -339,6 +607,41 @@ jobs:
           restore-prefixes-first-match: nix-${{ runner.os }}-
           gc-max-store-size-linux: 1073741824
           purge: false
-
       - name: Check Nix flake
         run: nix flake check --all-systems -Lv --show-trace
+      - name: ${{ fromJSON(needs.plan.outputs.receipts || '{}').nix || 'Uncached validation completed' }}
+        run: 'true'
+
+  validation-gate:
+    name: Validation gate
+    needs: [plan, typos, check, test, test-no-default-features, benchmarks, doctest, clippy, rustfmt, msrv, tarball, lychee, profiler, nix-flake]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: gigaverse-app/ci-esta/actions/validation-gate@v1
+        with:
+          needs: ${{ toJSON(needs) }}
+          planner: plan
+          lanes: ${{ needs.plan.outputs.lanes || '{}' }}
+          lane-jobs: '{"check":["check"],"test":["rust"],"test-no-default-features":["rust"],"benchmarks":["rust"],"doctest":["rust"],"clippy":["lint"],"rustfmt":["lint"],"msrv":["msrv"],"tarball":["tarball"],"lychee":["links"],"profiler":["rust"],"nix-flake":["nix"]}'
+
+  ci-report:
+    name: CI report
+    needs: [plan, typos, check, test, test-no-default-features, benchmarks, doctest, clippy, rustfmt, msrv, tarball, lychee, profiler, nix-flake, validation-gate]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: write
+    steps:
+      - uses: gigaverse-app/ci-esta/actions/ci-observability@v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          pull-request-number: ${{ github.event.pull_request.number }}
+          test-selection-artifact: ''
+          lane-selection-artifact: test-lane-selection
+          work-selection-artifact: cargo-work-selection-all-features-${{ github.run_attempt }}
+          publisher-job: CI report
+          required-gates-json: '[{"kind":"actions_job","job_name":"Validation gate"}]'
