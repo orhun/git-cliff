@@ -1,0 +1,86 @@
+{
+  "extends": "workflow",
+  "lanes": {
+    "rust": {
+      "roots": [
+        "git-cliff",
+        "git-cliff-core"
+      ],
+      "runners": [
+        "cargo"
+      ],
+      "inputs": [
+        ".config/nextest.toml",
+        "git-cliff/benches/**",
+        "git-cliff-core/benches/**"
+      ]
+    },
+    "check": {
+      "roots": [
+        "git-cliff",
+        "git-cliff-core"
+      ],
+      "runners": [
+        "cargo-check"
+      ]
+    },
+    "lint": {
+      "roots": [
+        "git-cliff",
+        "git-cliff-core"
+      ],
+      "runners": [
+        "cargo-check"
+      ],
+      "inputs": [
+        "rustfmt.toml"
+      ]
+    },
+    "msrv": {
+      "roots": [
+        "git-cliff",
+        "git-cliff-core"
+      ],
+      "runners": [
+        "cargo-check"
+      ]
+    },
+    "nix": {
+      "inputs": [
+        "flake.nix",
+        "flake.lock",
+        "**/*.nix",
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        "git-cliff/**",
+        "git-cliff-core/**",
+        "config/**",
+        "examples/**",
+        ".git-blame-ignore-revs"
+      ]
+    },
+    "tarball": {
+      "inputs": [
+        "npm/**",
+        "README.md",
+        "CHANGELOG.md"
+      ]
+    },
+    "links": {
+      "inputs": [
+        "website/docs/**",
+        "website/blog/**",
+        "*.md",
+        "lychee.toml",
+        ".lycheeignore"
+      ]
+    }
+  },
+  "global_inputs": [
+    ".github/ci-lanes.json"
+  ],
+  "disable_rules": [
+    "python-environment"
+  ]
+}

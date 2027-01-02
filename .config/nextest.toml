@@ -1,0 +1,10 @@
+[profile.default]
+status-level = "pass"
+final-status-level = "flaky"
+
+[profile.ci]
+# Idiomatic replacement for `-- --skip "repo::test::git_upstream_remote"`
+# (requires an upstream remote absent in isolated PR merges).
+default-filter = "not test(=repo::test::git_upstream_remote)"
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 3 }

@@ -1,0 +1,5 @@
+dependencies:
+  - readers:
+      - changelog_styles.rs
+    inputs: []
+    reason: Reads debian.changes written inside a per-test TempDir; CARGO_BIN_EXE_git-cliff is tracked automatically by cargo-selective
