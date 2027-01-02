@@ -59,7 +59,7 @@ jobs:
           fi
       - name: Resolve previous failures for lane admission
         id: prev
-        uses: gigaverse-app/ci-esta/actions/resolve-previous-failures@v1
+        uses: gigaverse-app/ci-esta/actions/resolve-previous-failures@9b3104f932d600a71c414e563fcbfb20834efff9 # v1.58.0
         with:
           artifact-pattern: cargo-junit-*
           junit-pattern: "**/junit*.xml"
@@ -67,7 +67,7 @@ jobs:
           output: ${{ runner.temp }}/previous-failures.txt
       - name: Plan affected lanes
         id: plan
-        uses: gigaverse-app/ci-esta/actions/plan-work@v1
+        uses: gigaverse-app/ci-esta/actions/plan-work@9b3104f932d600a71c414e563fcbfb20834efff9 # v1.58.0
         with:
           config: .github/ci-lanes.json
           full: ${{ steps.mode.outputs.full == 'true' && 'true' || 'auto' }}
@@ -75,7 +75,7 @@ jobs:
           install-cargo-selective: 'true'
       - name: Resolve lane evidence
         id: reuse
-        uses: gigaverse-app/ci-esta/actions/resolve-lane-evidence@v1
+        uses: gigaverse-app/ci-esta/actions/resolve-lane-evidence@9b3104f932d600a71c414e563fcbfb20834efff9 # v1.58.0
         with:
           planner-job: Evidence plan
           allow-reuse: ${{ steps.mode.outputs.full != 'true' && steps.plan.outputs.selection-base != '' && 'true' || 'false' }}
@@ -146,7 +146,7 @@ jobs:
       - name: Resolve previous failures (--all-features)
         id: prev
         if: needs.plan.outputs.full != 'true' && needs.plan.outputs.selection-base != ''
-        uses: gigaverse-app/ci-esta/actions/resolve-previous-failures@v1
+        uses: gigaverse-app/ci-esta/actions/resolve-previous-failures@9b3104f932d600a71c414e563fcbfb20834efff9 # v1.58.0
         with:
           artifact-pattern: cargo-junit-all-features-*
           junit-pattern: "**/junit*.xml"
@@ -155,7 +155,7 @@ jobs:
       - name: Run affected Cargo tests (--all-features)
         id: cargo
         if: needs.plan.outputs.full != 'true' && needs.plan.outputs.selection-base != ''
-        uses: gigaverse-app/ci-esta/actions/run-cargo-tests@v1
+        uses: gigaverse-app/ci-esta/actions/run-cargo-tests@9b3104f932d600a71c414e563fcbfb20834efff9 # v1.58.0
         with:
           base: ${{ needs.plan.outputs.selection-base }}
           full: 'auto'
@@ -225,7 +225,7 @@ jobs:
           cache-on-failure: true
       - name: Resolve previous failures (--no-default-features)
         id: prev
-        uses: gigaverse-app/ci-esta/actions/resolve-previous-failures@v1
+        uses: gigaverse-app/ci-esta/actions/resolve-previous-failures@9b3104f932d600a71c414e563fcbfb20834efff9 # v1.58.0
         with:
           artifact-pattern: cargo-junit-no-default-features-*
           junit-pattern: "**/junit*.xml"
@@ -233,7 +233,7 @@ jobs:
           output: ${{ runner.temp }}/previous-failures.txt
       - name: Run affected Cargo tests (--no-default-features)
         id: cargo
-        uses: gigaverse-app/ci-esta/actions/run-cargo-tests@v1
+        uses: gigaverse-app/ci-esta/actions/run-cargo-tests@9b3104f932d600a71c414e563fcbfb20834efff9 # v1.58.0
         with:
           base: ${{ needs.plan.outputs.selection-base }}
           full: ${{ needs.plan.outputs.full == 'true' && 'true' || 'auto' }}
@@ -491,7 +491,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Install MSRV toolchain
-        uses: dtolnay/rust-toolchain@1.88.0
+        uses: dtolnay/rust-toolchain@b0370f15e7a32973a9170f1a645263f87c5f1d19 # 1.88.0
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
         with:
@@ -618,7 +618,7 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-22.04
     steps:
-      - uses: gigaverse-app/ci-esta/actions/validation-gate@v1
+      - uses: gigaverse-app/ci-esta/actions/validation-gate@9b3104f932d600a71c414e563fcbfb20834efff9 # v1.58.0
         with:
           needs: ${{ toJSON(needs) }}
           planner: plan
@@ -636,7 +636,7 @@ jobs:
       checks: read
       pull-requests: write
     steps:
-      - uses: gigaverse-app/ci-esta/actions/ci-observability@v1
+      - uses: gigaverse-app/ci-esta/actions/ci-observability@9b3104f932d600a71c414e563fcbfb20834efff9 # v1.58.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           pull-request-number: ${{ github.event.pull_request.number }}
